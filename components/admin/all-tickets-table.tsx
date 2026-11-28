@@ -191,7 +191,7 @@ interface AllTicketsTableProps {
   initialView?: TicketListView
 }
 
-export function AllTicketsTable({ tickets, doorSales = [], events, fixedEventId, canRestoreUsedTickets = false, initialView = "confirmed" }: AllTicketsTableProps) {
+export function AllTicketsTable({ tickets: ticketsProp, doorSales = [], events, fixedEventId, canRestoreUsedTickets = false, initialView = "confirmed" }: AllTicketsTableProps) {
   const router = useRouter()
   const { toast } = useToast()
   const [loadingId, setLoadingId] = useState<string | null>(null)
@@ -212,6 +212,12 @@ export function AllTicketsTable({ tickets, doorSales = [], events, fixedEventId,
   const [expandedPurchaseGroups, setExpandedPurchaseGroups] = useState<Set<string>>(new Set())
   const [isBulkRejectDialogOpen, setIsBulkRejectDialogOpen] = useState(false)
   const [bulkRejectionReason, setBulkRejectionReason] = useState("")
+  const [statusOverrides, setStatusOverrides] = useState<Record<string, Partial<Ticket>>>({})
+  const tickets = useMemo(
+    () => (Array.isArray(ticketsProp) ? ticketsProp : []).map((ticket) => (statusOverrides[ticket.id] ? { ...ticket, ...statusOverrides[ticket.id] } : ticket)),
+    [ticketsProp, statusOverrides],
+  )
+
 
   const exportGuestList = () => {
     const escapeCell = (value: string | number) => `"${String(value).replace(/"/g, '""')}"`
@@ -726,6 +732,7 @@ export function AllTicketsTable({ tickets, doorSales = [], events, fixedEventId,
         throw new Error("El estado de la entrada cambió. Actualizá la página e intentá nuevamente.")
       }
 
+      setStatusOverrides((current) => ({ ...current, [ticket.id]: { status: "used", verified_at: new Date().toISOString() } }))
       setTicketToMarkUsed(null)
       toast({
         title: "Ingreso registrado",
@@ -753,6 +760,7 @@ export function AllTicketsTable({ tickets, doorSales = [], events, fixedEventId,
       const result = await restoreUsedTicket(ticket.id)
       if (!result.success) throw new Error(result.error)
 
+      setStatusOverrides((current) => ({ ...current, [ticket.id]: { status: "confirmed", verified_at: null, verified_by: null } }))
       setTicketToRestoreUsed(null)
       toast({
         title: "Uso revertido",
