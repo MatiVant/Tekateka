@@ -528,7 +528,7 @@ export function EventForm({ userId, isSuperadmin = false, event, venues = [], pe
           const selectedAddress = venues.find((option) => option.id === venueId)?.address
           return selectedAddress
             ? <p className="rounded-md bg-muted/60 px-3 py-2 text-sm"><span className="font-medium">Dirección:</span> {selectedAddress}</p>
-            : <p className="text-xs text-amber-700">Este espacio todavía no tiene dirección cargada. Pedile al equipo de TekaTeka que la agregue.</p>
+            : <p className="text-xs text-amber-700">Este espacio no tiene dirección cargada. Sin eso, el mail de la entrada solo muestra el botón de Google Maps. {isSuperadmin ? <Link href="/superadmin#venues" className="font-medium underline underline-offset-2">Cargala en Superadmin → Espacios</Link> : "Pedile al equipo de Tekateka que la complete en Superadmin → Espacios."}</p>
         })()}
         <p className="text-xs text-muted-foreground">Usá siempre el espacio existente para mantener unificados los informes y las portadas.</p>
       </>
@@ -543,7 +543,7 @@ export function EventForm({ userId, isSuperadmin = false, event, venues = [], pe
         <div className="space-y-2">
           <Label htmlFor="locationUrl">Ubicación en Google Maps (opcional)</Label>
           <Input id="locationUrl" type="url" placeholder="https://maps.google.com/..." value={locationUrl} onChange={(e) => setLocationUrl(e.target.value)} />
-          <p className="text-xs text-muted-foreground">Pegá el enlace para que los asistentes puedan abrir la ubicación.</p>
+          <p className="text-xs text-muted-foreground">Pegá el enlace para que los asistentes puedan abrir el mapa. No reemplaza la dirección escrita del espacio, que es la que aparece en los mails.</p>
         </div>
       </div>
         </CardContent>

@@ -1,5 +1,6 @@
 "use server"
 
+import { getEventLocation, renderEventLocationHtml } from "@/lib/event-location"
 import { createClient } from "@/lib/supabase/admin"
 import { sendConfirmedTicketEmail } from "@/lib/send-confirmed-ticket-email"
 import { sendApprovalRequestEmail } from "@/lib/send-approval-request-email"
@@ -325,7 +326,7 @@ export async function createTicket(data: CreateTicketData) {
 
         const { data: event } = await supabase
           .from("events")
-          .select("id, title, event_date, mercado_pago_link, transfer_alias, transfer_account_holder")
+          .select("id, title, event_date, mercado_pago_link, transfer_alias, transfer_account_holder, venue, location_url, venues(name, address, location_url)")
           .eq("id", data.event_id)
           .single()
 
@@ -333,6 +334,7 @@ export async function createTicket(data: CreateTicketData) {
           const quantity = data.ticketQuantity ?? 1
           const totalAmount = baseWithPlatformFee * quantity
           const entradasLabel = quantity === 1 ? "entrada" : `${quantity} entradas`
+          const locationHtml = renderEventLocationHtml(await getEventLocation(event))
           const requestHeaders = await headers()
           const forwardedHost = requestHeaders.get("x-forwarded-host") || requestHeaders.get("host")
           const forwardedProto = requestHeaders.get("x-forwarded-proto") || (forwardedHost?.includes("localhost") ? "http" : "https")
@@ -344,7 +346,7 @@ export async function createTicket(data: CreateTicketData) {
             replyTo: EMAIL_CONFIG.replyTo,
             to: buyerEmail,
             subject: `Reserva pendiente: ${event.title}`,
-            html: `<p>Hola ${data.buyer_name},</p><p>Registramos una <strong>reserva pendiente</strong> de ${entradasLabel} para <strong>${event.title}</strong>. Este correo no confirma todavía tus entradas: falta completar el pago o enviar el comprobante.</p><p><strong>Código de reserva:</strong> ${reservationCode}</p><p><strong>Fecha y hora: ${formatArgentinaDateTime(event.event_date)}</strong></p><p>Total: ${totalAmount.toLocaleString("es-AR", { style: "currency", currency: "ARS" })}.</p>${normalizedPaymentMethod === "transfer" && (event.transfer_alias || event.transfer_account_holder) ? `<p><strong>Recordá hacer la transferencia a:</strong><br />${event.transfer_alias ? `Alias: <strong>${event.transfer_alias}</strong><br />` : ""}${event.transfer_account_holder ? `A nombre de: <strong>${event.transfer_account_holder}</strong>` : ""}</p>` : ""}<p>${normalizedPaymentMethod === "transfer" ? "Cuando hagas la transferencia, volvé a este enlace para enviar el comprobante." : "Podés retomar el pago desde este enlace:"}</p><p><a href="${resumeUrl}">${normalizedPaymentMethod === "transfer" ? "Enviar comprobante" : "Continuar con Mercado Pago"}</a></p><p><a href="${resumeUrl}?action=cancel">No voy a comprar esta entrada</a></p><p>El enlace es privado y válido durante 48 horas.</p><p>Si iniciás otra compra para el mismo evento, recibirás otro correo con un código de reserva diferente.</p><p>Después, podés consultar el estado y tus entradas en <a href="${siteUrl.replace(/\/$/, "")}/my-tickets">Mis entradas</a> con la cuenta asociada a esta compra.</p><hr /><p style="font-size:12px;color:#666">Este correo es automático y no recibe respuestas. Si tenés dudas, escribinos a <a href="mailto:consultas@tekateka.com.ar">consultas@tekateka.com.ar</a>.</p>`,
+            html: `<p>Hola ${data.buyer_name},</p><p>Registramos una <strong>reserva pendiente</strong> de ${entradasLabel} para <strong>${event.title}</strong>. Este correo no confirma todavía tus entradas: falta completar el pago o enviar el comprobante.</p><p><strong>Código de reserva:</strong> ${reservationCode}</p><p><strong>Fecha y hora: ${formatArgentinaDateTime(event.event_date)}</strong></p>${locationHtml}<p>Total: ${totalAmount.toLocaleString("es-AR", { style: "currency", currency: "ARS" })}.</p>${normalizedPaymentMethod === "transfer" && (event.transfer_alias || event.transfer_account_holder) ? `<p><strong>Recordá hacer la transferencia a:</strong><br />${event.transfer_alias ? `Alias: <strong>${event.transfer_alias}</strong><br />` : ""}${event.transfer_account_holder ? `A nombre de: <strong>${event.transfer_account_holder}</strong>` : ""}</p>` : ""}<p>${normalizedPaymentMethod === "transfer" ? "Cuando hagas la transferencia, volvé a este enlace para enviar el comprobante." : "Podés retomar el pago desde este enlace:"}</p><p><a href="${resumeUrl}">${normalizedPaymentMethod === "transfer" ? "Enviar comprobante" : "Continuar con Mercado Pago"}</a></p><p><a href="${resumeUrl}?action=cancel">No voy a comprar esta entrada</a></p><p>El enlace es privado y válido durante 48 horas.</p><p>Si iniciás otra compra para el mismo evento, recibirás otro correo con un código de reserva diferente.</p><p>Después, podés consultar el estado y tus entradas en <a href="${siteUrl.replace(/\/$/, "")}/my-tickets">Mis entradas</a> con la cuenta asociada a esta compra.</p><hr /><p style="font-size:12px;color:#666">Este correo es automático y no recibe respuestas. Si tenés dudas, escribinos a <a href="mailto:consultas@tekateka.com.ar">consultas@tekateka.com.ar</a>.</p>`,
           })
           if (pendingEmail.error) {
             console.error("[email] Resend rechazó la reserva pendiente:", { from: EMAIL_CONFIG.from, message: pendingEmail.error.message })

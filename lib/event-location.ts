@@ -16,6 +16,17 @@ export type EventLocation = {
   mapUrl: string
 }
 
+const MAPS_FETCH_HEADERS = {
+  "User-Agent": "Mozilla/5.0 (compatible; Tekateka/1.0; +https://tekateka.com.ar) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+  Accept: "text/html,application/xhtml+xml",
+  "Accept-Language": "es-AR,es;q=0.9,en;q=0.8",
+}
+
+const SHORT_MAPS_HOST = /^(maps\.app\.goo\.gl|goo\.gl)$/i
+const MAPS_HOST = /google\.|goo\.gl/i
+const RESOLVE_TIMEOUT_MS = 3000
+const MAX_REDIRECTS = 4
+
 const clean = (value: string | null | undefined) => {
   const text = (value ?? "").replace(/\s+/g, " ").trim()
   return text.length > 0 ? text : null
@@ -31,9 +42,35 @@ const decodePart = (value: string) => {
   }
 }
 
+const isShortMapsUrl = (url: URL) => SHORT_MAPS_HOST.test(url.hostname)
+
+// Una dirección útil tiene calle y número, o al menos una palabra de calle.
+// No sirve un nombre de espacio solo ("La lengua del Juglar").
+export function looksLikeStreetAddress(value: string) {
+  const text = clean(value)
+  if (!text || isCoordinates(text)) return false
+  if (/\d/.test(text)) return true
+  return /\b(avda\.?|avenida|av\.|calle|pasaje|pje\.?|ruta|rta\.?|diagonal|diag\.?|boulevard|boul\.?|bv\.?|camino|plaza|barrio)\b/i.test(text)
+}
+
+const pickAddressCandidate = (value: string | null | undefined) => {
+  const text = clean(value)
+  if (!text || isCoordinates(text)) return null
+  return text
+}
+
+function stripNameFromAddress(address: string, name: string) {
+  const lowerAddress = address.toLocaleLowerCase("es-AR")
+  const lowerName = name.toLocaleLowerCase("es-AR")
+  if (lowerAddress === lowerName) return null
+  if (lowerAddress.startsWith(`${lowerName},`)) return clean(address.slice(name.length + 1))
+  return address
+}
+
 // Saca la dirección escrita de un link de Google Maps cuando viene en la URL
 // (?q=, ?query=, ?destination=, /maps/place/..., /maps/search/..., /maps/dir/...).
 // Los links cortos (maps.app.goo.gl) no la traen: para esos usamos resolveShortMapsUrl.
+// Ojo: muchas URLs de "lugar" quedan en /place/NombreDelEspacio/@coords, sin la calle.
 export function extractAddressFromMapsUrl(rawUrl: string | null | undefined): string | null {
   const url = clean(rawUrl)
   if (!url) return null
@@ -43,41 +80,76 @@ export function extractAddressFromMapsUrl(rawUrl: string | null | undefined): st
   } catch {
     return null
   }
-  if (!/google\.|goo\.gl/i.test(parsed.hostname)) return null
+  if (!MAPS_HOST.test(parsed.hostname)) return null
 
   for (const key of ["q", "query", "destination", "daddr", "address"]) {
-    const value = clean(parsed.searchParams.get(key))
-    if (value && !isCoordinates(value)) return value
+    const value = pickAddressCandidate(parsed.searchParams.get(key))
+    if (value) return value
   }
 
   const match = parsed.pathname.match(/\/maps\/(?:place|search)\/([^/]+)/) ?? parsed.pathname.match(/\/maps\/dir\/[^/]*\/([^/]+)/)
   if (match) {
-    const value = clean(decodePart(match[1]))
-    if (value && !isCoordinates(value)) return value
+    const value = pickAddressCandidate(decodePart(match[1]))
+    if (value) return value
   }
   return null
 }
 
-// Los links cortos de "Compartir" de Google Maps redirigen a la URL larga, que sí
-// trae la dirección. Seguimos solo la primera redirección, con un timeout corto,
-// y si algo falla simplemente no mostramos la dirección.
+function resolveRedirectLocation(current: URL, locationHeader: string | null): URL | null {
+  const raw = clean(locationHeader)
+  if (!raw) return null
+  try {
+    return new URL(raw, current)
+  } catch {
+    return null
+  }
+}
+
+// Los links cortos de "Compartir" redirigen a la URL larga. Seguimos unas pocas
+// redirecciones, con timeout corto y un User-Agent de navegador: sin eso, en
+// algunos entornos Google responde una página de consentimiento en vez del 302.
+// No geocodificamos las coordenadas: una inversa puede devolver un número de
+// puerta equivocado (en este espacio, 341 en vez de 343).
 export async function resolveShortMapsUrl(rawUrl: string | null | undefined): Promise<string | null> {
   const url = clean(rawUrl)
   if (!url) return null
-  let parsed: URL
+  let current: URL
   try {
-    parsed = new URL(url)
+    current = new URL(url)
   } catch {
     return null
   }
-  const isShortLink = /^(maps\.app\.goo\.gl|goo\.gl)$/i.test(parsed.hostname)
-  if (!isShortLink) return null
+  if (!isShortMapsUrl(current)) return null
+
+  const controller = new AbortController()
+  const timeout = setTimeout(() => controller.abort(), RESOLVE_TIMEOUT_MS)
   try {
-    const response = await fetch(parsed.toString(), { method: "GET", redirect: "manual", signal: AbortSignal.timeout(2500) })
-    return response.headers.get("location")
+    for (let hop = 0; hop < MAX_REDIRECTS; hop += 1) {
+      const response = await fetch(current.toString(), {
+        method: "GET",
+        redirect: "manual",
+        headers: MAPS_FETCH_HEADERS,
+        signal: controller.signal,
+      })
+      const next = resolveRedirectLocation(current, response.headers.get("location"))
+      if (!next) return isShortMapsUrl(current) ? null : current.toString()
+      current = next
+      if (!isShortMapsUrl(current)) return current.toString()
+    }
+    return isShortMapsUrl(current) ? null : current.toString()
   } catch {
     return null
+  } finally {
+    clearTimeout(timeout)
   }
+}
+
+function addressFromMapsUrl(rawUrl: string | null, name: string | null) {
+  const extracted = extractAddressFromMapsUrl(rawUrl)
+  if (!extracted) return null
+  const withoutName = name ? stripNameFromAddress(extracted, name) : extracted
+  if (!withoutName || !looksLikeStreetAddress(withoutName)) return null
+  return withoutName
 }
 
 export async function getEventLocation(input: EventLocationInput | null | undefined): Promise<EventLocation> {
@@ -85,16 +157,13 @@ export async function getEventLocation(input: EventLocationInput | null | undefi
   const name = clean(input?.venue) ?? clean(venueRow?.name)
   const locationUrl = clean(input?.location_url) ?? clean(venueRow?.location_url)
 
-  let address = clean(venueRow?.address) ?? extractAddressFromMapsUrl(locationUrl)
-  if (!address && locationUrl) address = extractAddressFromMapsUrl(await resolveShortMapsUrl(locationUrl))
-
-  // Si la dirección arranca repitiendo el nombre del lugar ("Club X, Av. Siempreviva 742"),
-  // mostramos solo la parte de la calle; si es exactamente el nombre, no la repetimos.
-  if (address && name) {
-    const lowerAddress = address.toLocaleLowerCase("es-AR")
-    const lowerName = name.toLocaleLowerCase("es-AR")
-    if (lowerAddress === lowerName) address = null
-    else if (lowerAddress.startsWith(`${lowerName},`)) address = clean(address.slice(name.length + 1))
+  // La dirección cargada en el espacio manda. Si no está, intentamos sacarla
+  // del link de Maps (incluye resolver links cortos).
+  let address = clean(venueRow?.address)
+  if (address && name) address = stripNameFromAddress(address, name) ?? address
+  if (!address) {
+    address = addressFromMapsUrl(locationUrl, name)
+    if (!address && locationUrl) address = addressFromMapsUrl(await resolveShortMapsUrl(locationUrl), name)
   }
 
   const query = [name, address].filter(Boolean).join(", ")

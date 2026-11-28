@@ -68,7 +68,7 @@ export async function saveVenue(formData: FormData): Promise<SaveVenueResult> {
 
   const id = text(formData.get("id"))
   if (id && !UUID_PATTERN.test(id)) return { ok: false, error: "Espacio inválido" }
-  const parsed = parseVenueFields(formData, { requireAddress: false })
+  const parsed = parseVenueFields(formData, { requireAddress: true })
   if (!parsed.ok) return parsed
 
   const supabase = createClient()
