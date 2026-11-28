@@ -5,20 +5,9 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Alert, AlertDescription } from '@/components/ui/alert';
-import { CheckCircle, XCircle, AlertTriangle, Camera, Keyboard, Loader2, Search, UserRoundCheck } from 'lucide-react';
-import { createClient } from '@/lib/supabase/client';
-import { TicketDetails } from './ticket-details';
+import { CheckCircle, XCircle, AlertTriangle, Camera, Keyboard, Loader2, Search, UserRoundCheck, Undo2 } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from '@/components/ui/alert-dialog';
+import { alreadyUsedMessage, normalizeQrCode } from '@/lib/door-check-in-format';
 
 type ManualTicket = {
   id: string;
@@ -28,9 +17,8 @@ type ManualTicket = {
   status: string;
   purchased_at: string | null;
   verified_at?: string | null;
+  tier_name?: string | null;
 };
-
-type AllTicket = ManualTicket;
 
 type DoorSale = {
   id: string;
@@ -41,152 +29,162 @@ type DoorSale = {
   created_at: string;
 };
 
+type ScanFeedback = {
+  type: 'success' | 'error' | 'warning';
+  message: string;
+  name?: string | null;
+  tierName?: string | null;
+  ticketId?: string;
+};
+
 interface QRScannerProps {
   userId?: string;
   eventId?: string;
   checkerToken?: string;
 }
 
-export function QRScanner({ userId, eventId, checkerToken }: QRScannerProps) {
-  const [scanMode, setScanMode] = useState<'camera' | 'manual'>('manual');
+const FEEDBACK_MS = 2000;
+const SAME_QR_COOLDOWN_MS = 2500;
+
+function guestName(ticket: { attendee_name?: string | null; buyer_name?: string | null } | null | undefined) {
+  return ticket?.attendee_name || ticket?.buyer_name || null;
+}
+
+function signalCheckIn(type: ScanFeedback['type']) {
+  try {
+    if (typeof navigator !== 'undefined') {
+      if (type === 'success') navigator.vibrate?.(80);
+      else navigator.vibrate?.([80, 60, 120]);
+    }
+  } catch { /* algunos navegadores no tienen vibración */ }
+  try {
+    const AudioCtx = window.AudioContext || (window as typeof window & { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.type = 'sine';
+    osc.frequency.value = type === 'success' ? 880 : type === 'warning' ? 392 : 220;
+    gain.gain.value = 0.07;
+    osc.start();
+    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.2);
+    osc.stop(ctx.currentTime + 0.22);
+    osc.onended = () => void ctx.close();
+  } catch { /* iOS puede bloquear el audio si no hubo un gesto */ }
+}
+
+export function QRScanner({ eventId, checkerToken }: QRScannerProps) {
+  const [scanMode, setScanMode] = useState<'camera' | 'manual'>('camera');
   const [manualCode, setManualCode] = useState('');
   const [isScanning, setIsScanning] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [manualEmail, setManualEmail] = useState('');
   const [manualTickets, setManualTickets] = useState<ManualTicket[]>([]);
-  const [allTickets, setAllTickets] = useState<AllTicket[]>([]);
+  const [allTickets, setAllTickets] = useState<ManualTicket[]>([]);
   const [ticketSearch, setTicketSearch] = useState('');
   const [doorSales, setDoorSales] = useState<DoorSale[]>([]);
   const [isLoadingAllTickets, setIsLoadingAllTickets] = useState(false);
   const [allTicketsError, setAllTicketsError] = useState<string | null>(null);
   const [manualLookupError, setManualLookupError] = useState<string | null>(null);
   const [isSearchingManual, setIsSearchingManual] = useState(false);
-  const [ticketToCheckIn, setTicketToCheckIn] = useState<ManualTicket | null>(null);
-  const [isManualCheckInPending, setIsManualCheckInPending] = useState(false);
+  const [checkingInId, setCheckingInId] = useState<string | null>(null);
   const [manualSearchOpen, setManualSearchOpen] = useState(false);
+  const [feedback, setFeedback] = useState<ScanFeedback | null>(null);
+  const [undoTicket, setUndoTicket] = useState<{ id: string; name: string } | null>(null);
+  const [isUndoing, setIsUndoing] = useState(false);
   const videoRef = useRef<HTMLVideoElement>(null);
   const scannerControlsRef = useRef<{ stop: () => void } | null>(null);
-  const [result, setResult] = useState<{
-    type: 'success' | 'error' | 'warning';
-    message: string;
-    ticket?: {
-      buyer_name: string;
-      attendee_name?: string | null;
-      buyer_email: string;
-      id: string;
-      qr_code: string;
-      status: string;
-      purchased_at: string;
-      events: { title: string; event_date: string; venue: string };
-    };
-  } | null>(null);
+  const verifyInFlightRef = useRef(false);
+  const lastQrRef = useRef<{ code: string; at: number } | null>(null);
+  const feedbackTimerRef = useRef<number | null>(null);
+  const undoTimerRef = useRef<number | null>(null);
 
-  const verifyTicket = useCallback(async (qrCode: string) => {
+  const canListTickets = Boolean(checkerToken || eventId);
+
+  const doorRequest = useCallback(async (body: Record<string, unknown>) => {
+    if (checkerToken) {
+      return fetch('/api/check-ticket', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: checkerToken, ...body }),
+        cache: 'no-store',
+      });
+    }
+    return fetch('/api/verify-ticket', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ eventId, ...body }),
+      cache: 'no-store',
+    });
+  }, [checkerToken, eventId]);
+
+  const showFeedback = useCallback((next: ScanFeedback) => {
+    if (feedbackTimerRef.current) window.clearTimeout(feedbackTimerRef.current);
+    setFeedback(next);
+    signalCheckIn(next.type);
+    feedbackTimerRef.current = window.setTimeout(() => setFeedback(null), FEEDBACK_MS);
+  }, []);
+
+  const markLocalTickets = useCallback((ticketId: string, status: string, verifiedAt: string | null) => {
+    const update = (ticket: ManualTicket) => ticket.id === ticketId ? { ...ticket, status, verified_at: verifiedAt } : ticket;
+    setAllTickets((current) => current.map(update));
+    setManualTickets((current) => current.map(update));
+  }, []);
+
+  const offerUndo = useCallback((ticketId: string, name: string) => {
+    if (undoTimerRef.current) window.clearTimeout(undoTimerRef.current);
+    setUndoTicket({ id: ticketId, name });
+    undoTimerRef.current = window.setTimeout(() => setUndoTicket(null), 8000);
+  }, []);
+
+  const verifyTicket = useCallback(async (rawCode: string) => {
+    const qrCode = normalizeQrCode(rawCode);
+    if (!qrCode || verifyInFlightRef.current) return;
+    const now = Date.now();
+    if (lastQrRef.current && lastQrRef.current.code === qrCode && now - lastQrRef.current.at < SAME_QR_COOLDOWN_MS) {
+      return;
+    }
+    lastQrRef.current = { code: qrCode, at: now };
+    verifyInFlightRef.current = true;
     setIsScanning(true);
-    setResult(null);
-
     try {
-      if (checkerToken) {
-        const response = await fetch('/api/check-ticket', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: checkerToken, action: 'check_in', qrCode: qrCode.trim() }) })
-        const payload = await response.json()
-        if (!response.ok) {
-          setResult({ type: 'error', message: payload.error || 'No se pudo verificar' })
-          return
-        }
-        setResult({ type: payload.type, message: payload.message, ticket: payload.ticket })
-        if (payload.type === 'success' && typeof navigator !== 'undefined') navigator.vibrate?.(100)
-        return
-      }
-
-      const supabase = createClient();
-
-      // Buscar el ticket por QR code
-      let ticketQuery = supabase
-        .from('tickets')
-        .select(`
-          *,
-          events (
-            id,
-            title,
-            event_date,
-            venue,
-            organizer_id
-          )
-        `)
-        .eq('qr_code', qrCode.trim())
-      if (eventId) ticketQuery = ticketQuery.eq('event_id', eventId)
-      const { data: ticket, error: ticketError } = await ticketQuery.single()
-
-
-      if (ticketError || !ticket) {
-        setResult({
-          type: 'error',
-          message: 'Código QR no válido. Este ticket no existe en el sistema.',
-        });
+      const response = await doorRequest({ action: 'check_in', qrCode });
+      const payload = await response.json().catch(() => null);
+      if (!response.ok && !payload?.type) {
+        showFeedback({ type: 'error', message: payload?.error || 'No se pudo verificar la entrada.' });
         return;
       }
-
-      // Verificar el estado del ticket
-      if (ticket.status === 'used') {
-        setResult({
-          type: 'warning',
-          message: 'Este ticket ya fue utilizado anteriormente.',
-          ticket,
-        });
-        return;
-      }
-
-      if (ticket.status === 'cancelled') {
-        setResult({
-          type: 'error',
-          message: 'Este ticket ha sido cancelado y no es válido.',
-          ticket,
-        });
-        return;
-      }
-
-      if (ticket.status === 'pending') {
-        setResult({
-          type: 'warning',
-          message: 'Ticket pendiente de confirmación. No sirve para ingresar hasta que el organizador lo apruebe.',
-          ticket,
-        });
-        return;
-      }
-
-      const { data: updatedTicket, error: updateError } = await supabase
-        .from('tickets')
-        .update({ status: 'used', verified_at: new Date().toISOString(), verified_by: userId })
-        .eq('id', ticket.id)
-        .eq('status', 'confirmed')
-        .select('id')
-        .maybeSingle();
-      if (updateError) throw updateError;
-      if (!updatedTicket) {
-        setResult({ type: 'warning', message: 'Este ticket ya fue utilizado anteriormente.', ticket: { ...ticket, status: 'used' } });
-        return;
-      }
-      setResult({
-        type: 'success',
-        message: 'Ingreso registrado correctamente.',
-        ticket: { ...ticket, status: 'used' },
+      const ticket = payload?.ticket as ManualTicket & { attendee_name?: string | null; tier_name?: string | null; verified_at?: string | null } | undefined;
+      const type = (payload?.type ?? 'error') as ScanFeedback['type'];
+      showFeedback({
+        type,
+        message: payload?.message || (type === 'success' ? 'Ingreso registrado.' : 'No se pudo verificar la entrada.'),
+        name: guestName(ticket),
+        tierName: ticket?.tier_name,
+        ticketId: ticket?.id,
       });
-      if (typeof navigator !== 'undefined') navigator.vibrate?.(100);
-    } catch (error) {
-      console.error('[v0] Error al verificar ticket:', error);
-      setResult({
-        type: 'error',
-        message: error instanceof Error ? error.message : 'Error al verificar el ticket. Intente nuevamente.',
-      });
+      if (ticket?.id) {
+        markLocalTickets(ticket.id, ticket.status, ticket.verified_at ?? (ticket.status === 'used' ? new Date().toISOString() : null));
+        if (type === 'success') offerUndo(ticket.id, guestName(ticket) || 'esta entrada');
+      }
+    } catch {
+      showFeedback({ type: 'error', message: 'Error al verificar la entrada. Intentá de nuevo.' });
     } finally {
+      verifyInFlightRef.current = false;
       setIsScanning(false);
     }
-  }, [checkerToken, eventId, userId]);
+  }, [doorRequest, markLocalTickets, offerUndo, showFeedback]);
+
+  const verifyTicketRef = useRef(verifyTicket);
+  useEffect(() => {
+    verifyTicketRef.current = verifyTicket;
+  }, [verifyTicket]);
 
   useEffect(() => {
-    if (scanMode !== 'camera' || result) return;
+    if (scanMode !== 'camera') return;
     let active = true;
-    let scanned = false;
     let stopScanner: (() => void) | null = null;
 
     const startCamera = async () => {
@@ -195,19 +193,18 @@ export function QRScanner({ userId, eventId, checkerToken }: QRScannerProps) {
         if (!navigator.mediaDevices?.getUserMedia) {
           throw new Error('Camera access is unavailable in this browser.');
         }
-
         const { BrowserQRCodeReader } = await import('@zxing/browser');
         if (!active || !videoRef.current) return;
-
         const reader = new BrowserQRCodeReader();
-        const controls = await reader.decodeFromVideoDevice(undefined, videoRef.current, (decoded) => {
-          if (!active || scanned || !decoded) return;
-          scanned = true;
-          const value = decoded.getText();
-          const match = value.match(/\/ticket\/([^/?#]+)/);
-          void verifyTicket(decodeURIComponent(match?.[1] ?? value));
-        });
-
+        const callback = (decoded: { getText: () => string } | undefined) => {
+          if (!active || !decoded) return;
+          void verifyTicketRef.current(decoded.getText());
+        };
+        const controls = await reader.decodeFromConstraints(
+          { video: { facingMode: { ideal: 'environment' } } },
+          videoRef.current,
+          callback,
+        );
         stopScanner = () => controls.stop();
         if (!active) {
           stopScanner();
@@ -227,35 +224,27 @@ export function QRScanner({ userId, eventId, checkerToken }: QRScannerProps) {
       scannerControlsRef.current?.stop();
       scannerControlsRef.current = null;
     };
-  }, [scanMode, result, verifyTicket]);
+  }, [scanMode]);
+
+  useEffect(() => () => {
+    if (feedbackTimerRef.current) window.clearTimeout(feedbackTimerRef.current);
+    if (undoTimerRef.current) window.clearTimeout(undoTimerRef.current);
+  }, []);
 
   const handleManualSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     const value = manualCode.trim();
     if (!value) return;
-    let code = value;
-    try {
-      const url = new URL(value);
-      const pathMatch = url.pathname.match(/\/ticket\/([^/]+)/i);
-      code = pathMatch?.[1] ?? url.searchParams.get('qr') ?? url.searchParams.get('code') ?? value;
-    } catch {
-      const match = value.match(/\/ticket\/([^/?#]+)/i);
-      code = match?.[1] ?? value;
-    }
-    void verifyTicket(decodeURIComponent(code).trim());
+    void verifyTicket(value);
     setManualCode('');
   };
 
-  const loadAllTickets = async () => {
-    if (!checkerToken || isLoadingAllTickets) return;
+  const loadAllTickets = useCallback(async () => {
+    if (!canListTickets || isLoadingAllTickets) return;
     setIsLoadingAllTickets(true);
     setAllTicketsError(null);
     try {
-      const response = await fetch('/api/check-ticket', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ token: checkerToken, action: 'list_all' }),
-      });
+      const response = await doorRequest({ action: 'list_all' });
       const payload = await response.json();
       if (!response.ok) throw new Error(payload.error || 'No se pudo cargar la lista de entradas.');
       setAllTickets(payload.tickets ?? []);
@@ -265,7 +254,16 @@ export function QRScanner({ userId, eventId, checkerToken }: QRScannerProps) {
     } finally {
       setIsLoadingAllTickets(false);
     }
-  };
+  }, [canListTickets, doorRequest, isLoadingAllTickets]);
+
+  const loadAllTicketsRef = useRef(loadAllTickets);
+  useEffect(() => {
+    loadAllTicketsRef.current = loadAllTickets;
+  }, [loadAllTickets]);
+
+  useEffect(() => {
+    if (canListTickets) void loadAllTicketsRef.current();
+  }, [canListTickets]);
 
   const searchManualTickets = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -274,11 +272,7 @@ export function QRScanner({ userId, eventId, checkerToken }: QRScannerProps) {
     setManualLookupError(null);
     setManualTickets([]);
     try {
-      const response = await fetch('/api/check-ticket', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ token: checkerToken, action: 'search_by_email', email: manualEmail.trim() }),
-      });
+      const response = await doorRequest({ action: 'search_by_email', email: manualEmail.trim() });
       const payload = await response.json();
       if (!response.ok) throw new Error(payload.error || 'No se pudieron buscar las entradas.');
       setManualTickets(payload.tickets ?? []);
@@ -290,84 +284,94 @@ export function QRScanner({ userId, eventId, checkerToken }: QRScannerProps) {
     }
   };
 
-  const confirmManualCheckIn = async () => {
-    if (!checkerToken || !ticketToCheckIn || isManualCheckInPending) return;
-    setIsManualCheckInPending(true);
+  const checkInFromList = async (ticket: ManualTicket) => {
+    if (checkingInId || ticket.status !== 'confirmed') return;
+    setCheckingInId(ticket.id);
+    const previous = { status: ticket.status, verified_at: ticket.verified_at ?? null };
+    markLocalTickets(ticket.id, 'used', new Date().toISOString());
     try {
-      const response = await fetch('/api/check-ticket', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ token: checkerToken, action: 'manual_check_in', ticketId: ticketToCheckIn.id }),
-      });
-      const payload = await response.json();
-      if (!response.ok) throw new Error(payload.error || 'No se pudo registrar el ingreso.');
-      if (payload.type !== 'success') {
-        setManualLookupError(payload.message || 'La entrada no se pudo marcar como usada.');
-        setManualTickets((current) => current.map((ticket) => ticket.id === ticketToCheckIn.id ? { ...ticket, status: payload.ticket?.status ?? ticket.status } : ticket));
-        setTicketToCheckIn(null);
+      const response = await doorRequest({ action: 'check_in', ticketId: ticket.id });
+      const payload = await response.json().catch(() => null);
+      if (!response.ok && !payload?.type) throw new Error(payload?.error || 'No se pudo registrar el ingreso.');
+      if (payload?.type !== 'success') {
+        markLocalTickets(ticket.id, payload?.ticket?.status ?? previous.status, payload?.ticket?.verified_at ?? previous.verified_at);
+        setManualLookupError(payload?.message || 'La entrada no se pudo marcar como usada.');
         return;
       }
-      setTicketToCheckIn(null);
-      setManualSearchOpen(false);
-      setManualTickets((current) => current.map((ticket) => ticket.id === ticketToCheckIn.id ? { ...ticket, status: 'used', verified_at: new Date().toISOString() } : ticket));
-      setAllTickets((current) => current.map((ticket) => ticket.id === ticketToCheckIn.id ? { ...ticket, status: 'used', verified_at: new Date().toISOString() } : ticket));
-      setManualEmail('');
-      setResult({ type: 'success', message: payload.message, ticket: payload.ticket });
+      markLocalTickets(ticket.id, 'used', payload.ticket?.verified_at ?? new Date().toISOString());
+      offerUndo(ticket.id, guestName(ticket) || 'esta entrada');
     } catch (error) {
+      markLocalTickets(ticket.id, previous.status, previous.verified_at);
       setManualLookupError(error instanceof Error ? error.message : 'No se pudo registrar el ingreso.');
-      setTicketToCheckIn(null);
     } finally {
-      setIsManualCheckInPending(false);
+      setCheckingInId(null);
     }
   };
 
-  const registerQrCheckIn = async () => {
-    if (!result?.ticket || isScanning) return;
-    setIsScanning(true);
+  const undoCheckIn = async () => {
+    if (!undoTicket || isUndoing) return;
+    setIsUndoing(true);
     try {
-      if (checkerToken) {
-        const response = await fetch('/api/check-ticket', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: checkerToken, action: 'check_in', qrCode: result.ticket.qr_code }) });
-        const payload = await response.json();
-        if (!response.ok) throw new Error(payload.error || 'No se pudo registrar el ingreso.');
-        setResult({ type: payload.type, message: payload.message, ticket: payload.ticket });
-        return;
-      }
-      const supabase = createClient();
-      const { data, error } = await supabase.from('tickets').update({ status: 'used', verified_at: new Date().toISOString(), verified_by: userId }).eq('id', result.ticket.id).eq('status', 'confirmed').select('id').maybeSingle();
-      if (error) throw error;
-      if (!data) throw new Error('La entrada ya fue utilizada o cambió de estado.');
-      setResult({ type: 'success', message: 'Ingreso registrado correctamente. La entrada ahora figura como usada.', ticket: { ...result.ticket, status: 'used' } });
+      const response = await doorRequest({ action: 'undo_check_in', ticketId: undoTicket.id });
+      const payload = await response.json().catch(() => null);
+      if (!response.ok || payload?.type === 'error') throw new Error(payload?.error || payload?.message || 'No se pudo deshacer.');
+      markLocalTickets(undoTicket.id, 'confirmed', null);
+      setUndoTicket(null);
     } catch (error) {
-      setResult({ type: 'error', message: error instanceof Error ? error.message : 'No se pudo registrar el ingreso.', ticket: result.ticket });
+      setManualLookupError(error instanceof Error ? error.message : 'No se pudo deshacer el ingreso.');
     } finally {
-      setIsScanning(false);
+      setIsUndoing(false);
     }
-  };
-
-  const handleScanAgain = () => {
-    setResult(null);
-    setManualCode('');
-    setManualLookupError(null);
   };
 
   const normalizedTicketSearch = ticketSearch.trim().toLocaleLowerCase('es-AR');
   const filteredTickets = normalizedTicketSearch
     ? allTickets.filter((ticket) => `${ticket.attendee_name || ''} ${ticket.buyer_name || ''} ${ticket.buyer_email || ''}`.toLocaleLowerCase('es-AR').includes(normalizedTicketSearch))
     : allTickets;
+  const enteredCount = allTickets.filter((ticket) => ticket.status === 'used').length;
+
+  const feedbackTitle = feedback?.type === 'success' ? 'INGRESO OK' : feedback?.type === 'warning' ? 'ATENCIÓN' : 'NO VÁLIDA';
+  const FeedbackIcon = feedback?.type === 'success' ? CheckCircle : feedback?.type === 'warning' ? AlertTriangle : XCircle;
 
   return (
     <div className="min-w-0 space-y-6">
+      {feedback && (
+        <div
+          className="fixed inset-0 z-50 flex items-end justify-center bg-black/50 p-4 sm:items-center"
+          role="alert"
+          aria-live="assertive"
+          onClick={() => setFeedback(null)}
+        >
+          <div
+            className={`w-full max-w-md rounded-3xl p-8 text-center shadow-2xl ${
+              feedback.type === 'success'
+                ? 'bg-green-600 text-white'
+                : feedback.type === 'warning'
+                  ? 'bg-amber-500 text-neutral-950'
+                  : 'bg-red-600 text-white'
+            }`}
+          >
+            <FeedbackIcon className="mx-auto h-16 w-16" aria-hidden="true" />
+            <p className="mt-4 text-3xl font-black tracking-wide">{feedbackTitle}</p>
+            {feedback.name && <p className="mt-3 text-2xl font-semibold leading-tight">{feedback.name}</p>}
+            {feedback.tierName && <p className="mt-1 text-base opacity-90">{feedback.tierName}</p>}
+            <p className="mt-3 text-sm font-medium opacity-90">{feedback.message}</p>
+          </div>
+        </div>
+      )}
+
+      {undoTicket && (
+        <div className="flex items-center justify-between gap-3 rounded-xl border bg-card p-3 text-sm shadow-sm" role="status">
+          <p>Ingresó <strong>{undoTicket.name}</strong>.</p>
+          <Button type="button" variant="outline" size="sm" onClick={() => void undoCheckIn()} disabled={isUndoing}>
+            {isUndoing ? <Loader2 className="mr-1 h-4 w-4 animate-spin" /> : <Undo2 className="mr-1 h-4 w-4" />}
+            Deshacer
+          </Button>
+        </div>
+      )}
+
       {/* Selector de modo */}
       <div className="flex gap-2 p-1 bg-muted rounded-lg">
-        <Button
-          type="button"
-          variant={scanMode === 'manual' ? 'default' : 'ghost'}
-          className="flex-1"
-          onClick={() => setScanMode('manual')}
-        >
-          <Keyboard className="mr-2 h-4 w-4" />
-          Manual
-        </Button>
         <Button
           type="button"
           variant={scanMode === 'camera' ? 'default' : 'ghost'}
@@ -377,10 +381,40 @@ export function QRScanner({ userId, eventId, checkerToken }: QRScannerProps) {
           <Camera className="mr-2 h-4 w-4" />
           Cámara
         </Button>
+        <Button
+          type="button"
+          variant={scanMode === 'manual' ? 'default' : 'ghost'}
+          className="flex-1"
+          onClick={() => setScanMode('manual')}
+        >
+          <Keyboard className="mr-2 h-4 w-4" />
+          Manual
+        </Button>
       </div>
 
+      {/* Modo cámara: se mantiene encendida, el resultado aparece encima */}
+      {scanMode === 'camera' && (
+        <div className="space-y-4">
+          {cameraError ? <Alert variant="destructive"><Camera className="h-4 w-4" /><AlertDescription>{cameraError}</AlertDescription></Alert> : (
+            <div className="overflow-hidden rounded-xl border bg-black">
+              <div className="relative">
+                <video ref={videoRef} className="aspect-[3/4] w-full object-cover sm:aspect-video" muted playsInline />
+                {isScanning && (
+                  <div className="absolute inset-0 flex items-center justify-center bg-black/45">
+                    <div className="rounded-full bg-white px-5 py-3 text-sm font-black tracking-[0.2em] text-primary shadow-lg" role="status" aria-live="polite">VERIFICANDO…</div>
+                  </div>
+                )}
+              </div>
+              <p className="p-3 text-center text-sm font-bold tracking-[0.18em] text-white" role="status" aria-live="polite">{isScanning ? 'VERIFICANDO…' : 'ESCANEANDO'}</p>
+              <p className="pb-3 text-center text-xs text-white/70">Apuntá la cámara al QR de la entrada. Si está ok, el ingreso se registra solo.</p>
+            </div>
+          )}
+          <Button type="button" variant="outline" className="w-full" onClick={() => setScanMode('manual')} disabled={isScanning}>Usar modo manual</Button>
+        </div>
+      )}
+
       {/* Modo manual */}
-      {scanMode === 'manual' && !result && (
+      {scanMode === 'manual' && (
         <form onSubmit={handleManualSubmit} className="space-y-4">
           <div className="space-y-2">
             <Label htmlFor="qrCode">Código QR del Ticket</Label>
@@ -401,20 +435,23 @@ export function QRScanner({ userId, eventId, checkerToken }: QRScannerProps) {
             </p>
           </div>
           <Button type="submit" className="w-full" disabled={isScanning || !manualCode.trim()}>
-            {isScanning ? <><Loader2 className="mr-2 inline h-4 w-4 animate-spin" />Verificando...</> : 'Verificar entrada'}
+            {isScanning ? <><Loader2 className="mr-2 inline h-4 w-4 animate-spin" />Verificando...</> : 'Dar ingreso'}
           </Button>
         </form>
       )}
 
-      {checkerToken && scanMode === 'manual' && !result && (
+      {canListTickets && (
         <div className="flex flex-col gap-4">
           <section className="rounded-xl border bg-card p-4 sm:p-5">
             <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
               <div>
                 <h2 className="font-semibold">Lista de entradas</h2>
-                <p className="text-sm text-muted-foreground">Entradas habilitadas para ingresar y registro de quienes ya entraron.</p>
+                <p className="text-sm text-muted-foreground">Registrá el ingreso acá si no podés leer el QR. La lista no se cierra.</p>
+                {allTickets.length > 0 && (
+                  <p className="mt-1 text-sm font-medium" aria-live="polite">Ingresaron {enteredCount} de {allTickets.length}</p>
+                )}
               </div>
-              <Button type="button" variant="outline" onClick={loadAllTickets} disabled={isLoadingAllTickets}>
+              <Button type="button" variant="outline" onClick={() => void loadAllTickets()} disabled={isLoadingAllTickets}>
                 {isLoadingAllTickets ? <><Loader2 className="mr-2 inline h-4 w-4 animate-spin" />Cargando…</> : allTickets.length || doorSales.length ? 'Actualizar lista' : 'Ver todas las entradas'}
               </Button>
             </div>
@@ -427,8 +464,8 @@ export function QRScanner({ userId, eventId, checkerToken }: QRScannerProps) {
                   type="search"
                   value={ticketSearch}
                   onChange={(event) => setTicketSearch(event.target.value)}
-                  placeholder="Buscar por nombre o email"
-                  aria-label="Buscar entrada por nombre o email"
+                  placeholder="Buscar por nombre, email o a nombre de"
+                  aria-label="Buscar entrada por nombre, email o a nombre de"
                   className="pl-9"
                 />
               </div>
@@ -441,7 +478,7 @@ export function QRScanner({ userId, eventId, checkerToken }: QRScannerProps) {
                   <thead className="bg-muted/60 text-left">
                     <tr>
                       <th className="px-3 py-2 font-medium">Titular</th>
-                      <th className="px-3 py-2 font-medium">Origen</th>
+                      <th className="px-3 py-2 font-medium">Tipo</th>
                       <th className="px-3 py-2 font-medium">Estado</th>
                       <th className="px-3 py-2 font-medium">¿Ingresó?</th>
                       <th className="px-3 py-2 text-right font-medium">Acción</th>
@@ -457,15 +494,16 @@ export function QRScanner({ userId, eventId, checkerToken }: QRScannerProps) {
                             {ticket.attendee_name && <p className="text-xs text-muted-foreground">Comprado por {ticket.buyer_name}</p>}
                             {ticket.buyer_email && <p className="text-xs text-muted-foreground">{ticket.buyer_email}</p>}
                           </td>
-                          <td className="px-3 py-3 text-muted-foreground">Online</td>
+                          <td className="px-3 py-3 text-muted-foreground">{ticket.tier_name || 'General'}</td>
                           <td className="px-3 py-3 text-muted-foreground">{ticket.status === 'confirmed' ? 'Confirmada' : 'Utilizada'}</td>
                           <td className="px-3 py-3">
                             <Badge variant={entered ? 'default' : 'outline'}>{entered ? 'Sí' : 'No'}</Badge>
                           </td>
                           <td className="px-3 py-3 text-right">
                             {ticket.status === 'confirmed' && (
-                              <Button type="button" size="sm" onClick={() => setTicketToCheckIn(ticket)}>
-                                <CheckCircle data-icon="inline-start" /> Registrar ingreso
+                              <Button type="button" size="sm" onClick={() => void checkInFromList(ticket)} disabled={checkingInId === ticket.id}>
+                                {checkingInId === ticket.id ? <Loader2 className="mr-1 h-4 w-4 animate-spin" /> : <CheckCircle className="mr-1 h-4 w-4" />}
+                                Dar ingreso
                               </Button>
                             )}
                           </td>
@@ -485,16 +523,21 @@ export function QRScanner({ userId, eventId, checkerToken }: QRScannerProps) {
                           <p className="break-words font-medium leading-tight">{ticket.attendee_name || ticket.buyer_name || 'Titular sin nombre'}</p>
                           {ticket.attendee_name && <p className="mt-0.5 text-xs text-muted-foreground">Comprado por {ticket.buyer_name}</p>}
                           {ticket.buyer_email && <p className="mt-1 truncate text-xs text-muted-foreground">{ticket.buyer_email}</p>}
+                          {ticket.tier_name && <p className="mt-1 text-xs text-muted-foreground">{ticket.tier_name}</p>}
                         </div>
                         {entered ? (
-                          <CheckCircle className="mt-0.5 h-5 w-5 shrink-0 text-green-600" aria-label="Ingresó" />
+                          <Badge variant="default" className="shrink-0 text-[10px]">Ingresó</Badge>
                         ) : (
                           <Badge variant="outline" className="shrink-0 text-[10px]">No ingresó</Badge>
                         )}
                       </div>
+                      {entered && ticket.verified_at && (
+                        <p className="mt-2 text-xs text-muted-foreground">{alreadyUsedMessage(ticket.verified_at)}</p>
+                      )}
                       {ticket.status === 'confirmed' && (
-                        <Button type="button" size="sm" className="mt-3 w-full" onClick={() => setTicketToCheckIn(ticket)}>
-                          <CheckCircle data-icon="inline-start" /> Registrar ingreso
+                        <Button type="button" size="sm" className="mt-3 w-full" onClick={() => void checkInFromList(ticket)} disabled={checkingInId === ticket.id}>
+                          {checkingInId === ticket.id ? <Loader2 className="mr-1 h-4 w-4 animate-spin" /> : <CheckCircle className="mr-1 h-4 w-4" />}
+                          Dar ingreso
                         </Button>
                       )}
                     </article>
@@ -551,6 +594,7 @@ export function QRScanner({ userId, eventId, checkerToken }: QRScannerProps) {
             )}
           </section>
 
+          {checkerToken && (
           <section className="rounded-xl border bg-card p-4 sm:p-5">
           <button
             type="button"
@@ -591,7 +635,7 @@ export function QRScanner({ userId, eventId, checkerToken }: QRScannerProps) {
                   />
                 </div>
                 <Button type="submit" variant="outline" disabled={isSearchingManual || !manualEmail.trim()}>
-                  <Search data-icon="inline-start" />
+                  <Search className="mr-1 h-4 w-4" />
                   {isSearchingManual ? 'Buscando…' : 'Buscar entradas'}
                 </Button>
               </form>
@@ -613,8 +657,9 @@ export function QRScanner({ userId, eventId, checkerToken }: QRScannerProps) {
                         <div className="flex shrink-0 items-center gap-2">
                           <Badge variant={ticket.status === 'used' ? 'secondary' : canCheckIn ? 'outline' : 'destructive'}>{statusLabel}</Badge>
                           {canCheckIn && (
-                            <Button type="button" size="sm" onClick={() => setTicketToCheckIn(ticket)}>
-                              <CheckCircle data-icon="inline-start" /> Registrar ingreso
+                            <Button type="button" size="sm" onClick={() => void checkInFromList(ticket)} disabled={checkingInId === ticket.id}>
+                              {checkingInId === ticket.id ? <Loader2 className="mr-1 h-4 w-4 animate-spin" /> : <CheckCircle className="mr-1 h-4 w-4" />}
+                              Dar ingreso
                             </Button>
                           )}
                         </div>
@@ -626,68 +671,7 @@ export function QRScanner({ userId, eventId, checkerToken }: QRScannerProps) {
             </div>
           )}
           </section>
-        </div>
-      )}
-
-      <AlertDialog open={Boolean(ticketToCheckIn)} onOpenChange={(open) => { if (!open && !isManualCheckInPending) setTicketToCheckIn(null); }}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>¿Registrar este ingreso?</AlertDialogTitle>
-            <AlertDialogDescription>
-              {ticketToCheckIn
-                ? `La entrada de ${ticketToCheckIn.attendee_name || ticketToCheckIn.buyer_name || 'este titular'} se marcará como usada. Esta acción no se puede deshacer desde el lector.`
-                : 'La entrada se marcará como usada. Esta acción no se puede deshacer desde el lector.'}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel disabled={isManualCheckInPending}>Cancelar</AlertDialogCancel>
-            <AlertDialogAction onClick={(event) => { event.preventDefault(); void confirmManualCheckIn(); }} disabled={isManualCheckInPending}>
-              {isManualCheckInPending ? 'Registrando…' : 'Sí, registrar ingreso'}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
-
-      {/* Modo cámara */}
-      {scanMode === 'camera' && !result && (
-        <div className="space-y-4">
-          {cameraError ? <Alert variant="destructive"><Camera className="h-4 w-4" /><AlertDescription>{cameraError}</AlertDescription></Alert> : <div className="overflow-hidden rounded-xl border bg-black"><div className="relative"><video ref={videoRef} className="aspect-video w-full object-cover" muted playsInline />{isScanning && <div className="absolute inset-0 flex items-center justify-center bg-black/45"><div className="rounded-full bg-white px-5 py-3 text-sm font-black tracking-[0.2em] text-primary shadow-lg" role="status" aria-live="polite">VERIFICANDO ENTRADA…</div></div>}</div><p className="p-3 text-center text-sm font-bold tracking-[0.18em] text-white" role="status" aria-live="polite">{isScanning ? 'VERIFICANDO ENTRADA…' : 'ESCANEANDO'}</p><p className="pb-3 text-center text-xs text-white/70">Apuntá la cámara al QR de la entrada</p></div>}
-          <Button type="button" variant="outline" className="w-full" onClick={() => setScanMode('manual')} disabled={isScanning}>Usar modo manual</Button>
-        </div>
-      )}
-
-      {/* Resultado de verificación */}
-      {result && (
-        <div className="space-y-4">
-          <Alert
-            variant={result.type === 'error' ? 'destructive' : 'default'}
-            className={
-              result.type === 'success'
-                ? 'border-green-500 bg-green-50 text-green-900 dark:bg-green-950 dark:text-green-100'
-                : result.type === 'warning'
-                ? 'border-yellow-500 bg-yellow-50 text-yellow-900 dark:bg-yellow-950 dark:text-yellow-100'
-                : ''
-            }
-          >
-            {result.type === 'success' && <CheckCircle className="h-5 w-5" />}
-            {result.type === 'error' && <XCircle className="h-5 w-5" />}
-            {result.type === 'warning' && <AlertTriangle className="h-5 w-5" />}
-            <AlertDescription className="font-medium">
-              {result.message}
-            </AlertDescription>
-          </Alert>
-
-          {result.ticket && <TicketDetails ticket={result.ticket} />}
-
-          {result.ticket?.status === 'confirmed' && result.type === 'success' && (
-            <Button onClick={() => void registerQrCheckIn()} className="w-full" disabled={isScanning}>
-              {isScanning ? 'Registrando ingreso…' : 'Registrar ingreso'}
-            </Button>
           )}
-
-          <Button onClick={handleScanAgain} variant={result.ticket?.status === 'confirmed' && result.type === 'success' ? 'outline' : 'default'} className="w-full">
-            Escanear Otro Ticket
-          </Button>
         </div>
       )}
     </div>
