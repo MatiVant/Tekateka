@@ -19,6 +19,7 @@ function VenueFields({ prefix, venue, requireAddress = false }: { prefix: string
       <div className="space-y-1.5">
         <Label htmlFor={`${prefix}-address`}>Dirección</Label>
         <Input id={`${prefix}-address`} name="address" required={requireAddress} maxLength={200} defaultValue={venue?.address ?? ""} placeholder="Calle 123, Ciudad" />
+        <p className="text-xs text-muted-foreground">Calle, número y ciudad. Sin esto, el mail de la entrada solo muestra el botón de Google Maps.</p>
       </div>
       <div className="space-y-1.5">
         <Label htmlFor={`${prefix}-maps`}>Link de Google Maps (opcional)</Label>
@@ -47,7 +48,7 @@ function VenueForm({ venue, onSaved }: { venue?: CatalogVenue; onSaved?: () => v
 
   return (
     <form action={submit} className="grid gap-3 rounded-md border p-3 md:grid-cols-[1fr_1.4fr_1fr_auto] md:items-end">
-      <VenueFields prefix={prefix} venue={venue} />
+      <VenueFields prefix={prefix} venue={venue} requireAddress />
       <Button type="submit" variant={venue ? "outline" : "default"} disabled={isPending}>
         {isPending && <Loader2 className="mr-2 size-4 animate-spin" />}
         {venue ? "Guardar" : "Crear espacio"}
@@ -116,8 +117,8 @@ export function VenueManager({ venues, proposals = [], proposalsEnabled = true }
         </div>
       )}
       <p className="text-sm text-muted-foreground">
-        La dirección de cada espacio aparece escrita en los mails de entradas y en la página del evento.
-        {withoutAddress > 0 && <> <strong className="text-foreground">{withoutAddress} {withoutAddress === 1 ? "espacio no tiene" : "espacios no tienen"} dirección cargada.</strong></>}
+        La dirección de cada espacio aparece escrita en los mails de entradas y en la página del evento. Si falta, el mail muestra solo el botón de Google Maps.
+        {withoutAddress > 0 && <> <strong className="text-foreground">{withoutAddress} {withoutAddress === 1 ? "espacio no tiene" : "espacios no tienen"} dirección cargada.</strong> Completala acá para que salga en los próximos envíos y reenvíos.</>}
       </p>
       <div className="space-y-3">
         {venues.map((venue) => <VenueForm key={venue.id} venue={venue} />)}
