@@ -172,15 +172,16 @@ export async function performDoorCheckIn(
 
 export async function undoDoorCheckIn(
   supabase: SupabaseClient,
-  params: { ticketId: string; eventId?: string | null },
+  params: { ticketId: string; eventId: string },
 ): Promise<DoorCheckResult> {
-  let query = supabase
+  const { data, error } = await supabase
     .from("tickets")
     .update({ status: "confirmed", verified_at: null, verified_by: null })
     .eq("id", params.ticketId)
+    .eq("event_id", params.eventId)
     .eq("status", "used")
-  if (params.eventId) query = query.eq("event_id", params.eventId)
-  const { data, error } = await query.select("id, buyer_name, buyer_email, qr_code, status, purchased_at, events(id, title, event_date, venue)").maybeSingle()
+    .select("id, buyer_name, buyer_email, qr_code, status, purchased_at, events(id, title, event_date, venue)")
+    .maybeSingle()
   if (error) throw error
   if (!data) {
     return { type: "error", message: "No se pudo deshacer el ingreso. La entrada ya no figura como usada.", httpStatus: 409 }

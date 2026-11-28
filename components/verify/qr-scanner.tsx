@@ -8,6 +8,16 @@ import { Alert, AlertDescription } from '@/components/ui/alert';
 import { CheckCircle, XCircle, AlertTriangle, Camera, Keyboard, Loader2, Search, UserRoundCheck, Undo2 } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { alreadyUsedMessage, normalizeQrCode } from '@/lib/door-check-in-format';
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from '@/components/ui/alert-dialog';
 
 type ManualTicket = {
   id: string;
@@ -94,6 +104,8 @@ export function QRScanner({ eventId, checkerToken }: QRScannerProps) {
   const [feedback, setFeedback] = useState<ScanFeedback | null>(null);
   const [undoTicket, setUndoTicket] = useState<{ id: string; name: string } | null>(null);
   const [isUndoing, setIsUndoing] = useState(false);
+  const [ticketToRevert, setTicketToRevert] = useState<ManualTicket | null>(null);
+  const [confirmRevertFromFeedback, setConfirmRevertFromFeedback] = useState(false);
   const videoRef = useRef<HTMLVideoElement>(null);
   const scannerControlsRef = useRef<{ stop: () => void } | null>(null);
   const verifyInFlightRef = useRef(false);
@@ -122,9 +134,15 @@ export function QRScanner({ eventId, checkerToken }: QRScannerProps) {
 
   const showFeedback = useCallback((next: ScanFeedback) => {
     if (feedbackTimerRef.current) window.clearTimeout(feedbackTimerRef.current);
+    setConfirmRevertFromFeedback(false);
     setFeedback(next);
     signalCheckIn(next.type);
-    feedbackTimerRef.current = window.setTimeout(() => setFeedback(null), FEEDBACK_MS);
+    // El cartel ámbar de "ya ingresó" se queda más tiempo, para alcanzar a revertir.
+    const delay = next.type === 'warning' && next.ticketId ? 8000 : FEEDBACK_MS;
+    feedbackTimerRef.current = window.setTimeout(() => {
+      setFeedback(null);
+      setConfirmRevertFromFeedback(false);
+    }, delay);
   }, []);
 
   const markLocalTickets = useCallback((ticketId: string, status: string, verifiedAt: string | null) => {
@@ -308,17 +326,20 @@ export function QRScanner({ eventId, checkerToken }: QRScannerProps) {
     }
   };
 
-  const undoCheckIn = async () => {
-    if (!undoTicket || isUndoing) return;
+  const revertCheckIn = async (ticketId: string) => {
+    if (!ticketId || isUndoing) return;
     setIsUndoing(true);
     try {
-      const response = await doorRequest({ action: 'undo_check_in', ticketId: undoTicket.id });
+      const response = await doorRequest({ action: 'undo_check_in', ticketId });
       const payload = await response.json().catch(() => null);
-      if (!response.ok || payload?.type === 'error') throw new Error(payload?.error || payload?.message || 'No se pudo deshacer.');
-      markLocalTickets(undoTicket.id, 'confirmed', null);
-      setUndoTicket(null);
+      if (!response.ok || payload?.type === 'error') throw new Error(payload?.error || payload?.message || 'No se pudo revertir el ingreso.');
+      markLocalTickets(ticketId, 'confirmed', null);
+      setUndoTicket((current) => current?.id === ticketId ? null : current);
+      setTicketToRevert(null);
+      setConfirmRevertFromFeedback(false);
+      setFeedback(null);
     } catch (error) {
-      setManualLookupError(error instanceof Error ? error.message : 'No se pudo deshacer el ingreso.');
+      setManualLookupError(error instanceof Error ? error.message : 'No se pudo revertir el ingreso.');
     } finally {
       setIsUndoing(false);
     }
@@ -340,7 +361,10 @@ export function QRScanner({ eventId, checkerToken }: QRScannerProps) {
           className="fixed inset-0 z-50 flex items-end justify-center bg-black/50 p-4 sm:items-center"
           role="alert"
           aria-live="assertive"
-          onClick={() => setFeedback(null)}
+          onClick={() => {
+            setFeedback(null);
+            setConfirmRevertFromFeedback(false);
+          }}
         >
           <div
             className={`w-full max-w-md rounded-3xl p-8 text-center shadow-2xl ${
@@ -350,12 +374,35 @@ export function QRScanner({ eventId, checkerToken }: QRScannerProps) {
                   ? 'bg-amber-500 text-neutral-950'
                   : 'bg-red-600 text-white'
             }`}
+            onClick={(event) => event.stopPropagation()}
           >
             <FeedbackIcon className="mx-auto h-16 w-16" aria-hidden="true" />
             <p className="mt-4 text-3xl font-black tracking-wide">{feedbackTitle}</p>
             {feedback.name && <p className="mt-3 text-2xl font-semibold leading-tight">{feedback.name}</p>}
             {feedback.tierName && <p className="mt-1 text-base opacity-90">{feedback.tierName}</p>}
             <p className="mt-3 text-sm font-medium opacity-90">{feedback.message}</p>
+            {feedback.type === 'warning' && feedback.ticketId && (
+              confirmRevertFromFeedback ? (
+                <div className="mt-5 space-y-3">
+                  <p className="text-sm font-medium">¿Revertir el ingreso de {feedback.name || 'esta entrada'}? Va a volver a quedar habilitada.</p>
+                  <div className="flex gap-2">
+                    <Button type="button" variant="secondary" className="flex-1" onClick={() => setConfirmRevertFromFeedback(false)} disabled={isUndoing}>Cancelar</Button>
+                    <Button type="button" className="flex-1 bg-neutral-950 text-white hover:bg-neutral-800" onClick={() => void revertCheckIn(feedback.ticketId!)} disabled={isUndoing}>
+                      {isUndoing ? <Loader2 className="mr-1 h-4 w-4 animate-spin" /> : <Undo2 className="mr-1 h-4 w-4" />}
+                      Sí, revertir
+                    </Button>
+                  </div>
+                </div>
+              ) : (
+                <Button type="button" variant="secondary" className="mt-5 w-full" onClick={() => {
+                  if (feedbackTimerRef.current) window.clearTimeout(feedbackTimerRef.current);
+                  setConfirmRevertFromFeedback(true);
+                }} disabled={isUndoing}>
+                  <Undo2 className="mr-2 h-4 w-4" />
+                  Revertir ingreso
+                </Button>
+              )
+            )}
           </div>
         </div>
       )}
@@ -363,7 +410,7 @@ export function QRScanner({ eventId, checkerToken }: QRScannerProps) {
       {undoTicket && (
         <div className="flex items-center justify-between gap-3 rounded-xl border bg-card p-3 text-sm shadow-sm" role="status">
           <p>Ingresó <strong>{undoTicket.name}</strong>.</p>
-          <Button type="button" variant="outline" size="sm" onClick={() => void undoCheckIn()} disabled={isUndoing}>
+          <Button type="button" variant="outline" size="sm" onClick={() => void revertCheckIn(undoTicket.id)} disabled={isUndoing}>
             {isUndoing ? <Loader2 className="mr-1 h-4 w-4 animate-spin" /> : <Undo2 className="mr-1 h-4 w-4" />}
             Deshacer
           </Button>
@@ -501,9 +548,15 @@ export function QRScanner({ eventId, checkerToken }: QRScannerProps) {
                           </td>
                           <td className="px-3 py-3 text-right">
                             {ticket.status === 'confirmed' && (
-                              <Button type="button" size="sm" onClick={() => void checkInFromList(ticket)} disabled={checkingInId === ticket.id}>
+                              <Button type="button" size="sm" onClick={() => void checkInFromList(ticket)} disabled={checkingInId === ticket.id || isUndoing}>
                                 {checkingInId === ticket.id ? <Loader2 className="mr-1 h-4 w-4 animate-spin" /> : <CheckCircle className="mr-1 h-4 w-4" />}
                                 Dar ingreso
+                              </Button>
+                            )}
+                            {entered && (
+                              <Button type="button" size="sm" variant="outline" onClick={() => setTicketToRevert(ticket)} disabled={isUndoing}>
+                                <Undo2 className="mr-1 h-4 w-4" />
+                                Revertir ingreso
                               </Button>
                             )}
                           </td>
@@ -535,9 +588,15 @@ export function QRScanner({ eventId, checkerToken }: QRScannerProps) {
                         <p className="mt-2 text-xs text-muted-foreground">{alreadyUsedMessage(ticket.verified_at)}</p>
                       )}
                       {ticket.status === 'confirmed' && (
-                        <Button type="button" size="sm" className="mt-3 w-full" onClick={() => void checkInFromList(ticket)} disabled={checkingInId === ticket.id}>
+                        <Button type="button" size="sm" className="mt-3 w-full" onClick={() => void checkInFromList(ticket)} disabled={checkingInId === ticket.id || isUndoing}>
                           {checkingInId === ticket.id ? <Loader2 className="mr-1 h-4 w-4 animate-spin" /> : <CheckCircle className="mr-1 h-4 w-4" />}
                           Dar ingreso
+                        </Button>
+                      )}
+                      {entered && (
+                        <Button type="button" size="sm" variant="outline" className="mt-3 w-full" onClick={() => setTicketToRevert(ticket)} disabled={isUndoing}>
+                          <Undo2 className="mr-1 h-4 w-4" />
+                          Revertir ingreso
                         </Button>
                       )}
                     </article>
@@ -657,9 +716,15 @@ export function QRScanner({ eventId, checkerToken }: QRScannerProps) {
                         <div className="flex shrink-0 items-center gap-2">
                           <Badge variant={ticket.status === 'used' ? 'secondary' : canCheckIn ? 'outline' : 'destructive'}>{statusLabel}</Badge>
                           {canCheckIn && (
-                            <Button type="button" size="sm" onClick={() => void checkInFromList(ticket)} disabled={checkingInId === ticket.id}>
+                            <Button type="button" size="sm" onClick={() => void checkInFromList(ticket)} disabled={checkingInId === ticket.id || isUndoing}>
                               {checkingInId === ticket.id ? <Loader2 className="mr-1 h-4 w-4 animate-spin" /> : <CheckCircle className="mr-1 h-4 w-4" />}
                               Dar ingreso
+                            </Button>
+                          )}
+                          {ticket.status === 'used' && (
+                            <Button type="button" size="sm" variant="outline" onClick={() => setTicketToRevert(ticket)} disabled={isUndoing}>
+                              <Undo2 className="mr-1 h-4 w-4" />
+                              Revertir ingreso
                             </Button>
                           )}
                         </div>
@@ -674,6 +739,24 @@ export function QRScanner({ eventId, checkerToken }: QRScannerProps) {
           )}
         </div>
       )}
+      <AlertDialog open={Boolean(ticketToRevert)} onOpenChange={(open) => { if (!open && !isUndoing) setTicketToRevert(null); }}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>¿Revertir este ingreso?</AlertDialogTitle>
+            <AlertDialogDescription>
+              {ticketToRevert
+                ? `La entrada de ${guestName(ticketToRevert) || 'este titular'} va a volver a quedar confirmada y se va a poder volver a usar en la puerta.`
+                : 'La entrada va a volver a quedar confirmada y se va a poder volver a usar en la puerta.'}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={isUndoing}>Cancelar</AlertDialogCancel>
+            <AlertDialogAction onClick={(event) => { event.preventDefault(); if (ticketToRevert) void revertCheckIn(ticketToRevert.id); }} disabled={isUndoing}>
+              {isUndoing ? 'Revirtiendo…' : 'Sí, revertir ingreso'}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   );
 }

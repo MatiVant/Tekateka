@@ -36,6 +36,7 @@ export default async function PublicTicketPage({ params }: { params: Promise<{ q
         <h1 className="mb-6 text-center text-2xl font-bold">Entrada digital</h1>
         {canCheckIn && (
           <TicketDoorCheckIn
+            ticketId={ticket.id}
             qrCode={ticket.qr_code}
             initialStatus={ticket.status}
             verifiedAt={ticket.verified_at ?? null}
