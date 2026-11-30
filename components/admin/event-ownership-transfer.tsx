@@ -35,8 +35,12 @@ export function EventOwnershipTransfer({ eventId, currentTransfer }: EventOwners
 
     startTransition(async () => {
       try {
-        await requestOwnershipTransfer(eventId, email.trim())
-        setSuccess('Solicitud de transferencia enviada')
+        const result = await requestOwnershipTransfer(eventId, email.trim())
+        if (!result.success) {
+          setError(result.error)
+          return
+        }
+        setSuccess(result.message)
         setEmail('')
       } catch (err) {
         setError(err instanceof Error ? err.message : 'Error al solicitar transferencia')
@@ -49,8 +53,12 @@ export function EventOwnershipTransfer({ eventId, currentTransfer }: EventOwners
 
     startTransition(async () => {
       try {
-        await cancelOwnershipTransfer(currentTransfer.id)
-        setSuccess('Solicitud cancelada')
+        const result = await cancelOwnershipTransfer(currentTransfer.id)
+        if (!result.success) {
+          setError(result.error)
+          return
+        }
+        setSuccess(result.message)
       } catch (err) {
         setError(err instanceof Error ? err.message : 'Error al cancelar')
       }

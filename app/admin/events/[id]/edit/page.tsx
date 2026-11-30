@@ -4,7 +4,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { createClient } from "@/lib/supabase/server"
 import { EventForm } from "@/components/admin/event-form"
 import { EventOwnershipTransfer } from "@/components/admin/event-ownership-transfer"
-import { getPendingTransfersForEvent } from "@/app/actions/event-ownership-transfer"
+import { getPendingTransfersForEvent } from "@/lib/event-ownership"
 import { getAudienceTags } from "@/app/actions/audience-tags"
 import { getMyPendingVenueProposals } from "@/lib/venue-proposals"
 

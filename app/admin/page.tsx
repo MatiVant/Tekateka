@@ -15,7 +15,7 @@ import { MercadoPagoConnect } from "@/components/admin/mercadopago-connect"
 import { ContactSuperadmin } from "@/components/admin/contact-superadmin"
 import { PendingOwnershipTransfers } from "@/components/admin/pending-ownership-transfers"
 import { WeeklySalesSummaryButton } from "@/components/admin/weekly-sales-summary-button"
-import { getPendingTransfers } from "@/app/actions/event-ownership-transfer"
+import { getPendingTransfers } from "@/lib/event-ownership"
 // import { archivePastEvents } from "@/app/actions/archive-event"
 
 const formatCurrency = (amount: number) =>
