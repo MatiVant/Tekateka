@@ -35,8 +35,13 @@ export function PendingOwnershipTransfers({ transfers }: PendingOwnershipTransfe
   const handleAccept = (transferId: string, eventTitle: string) => {
     startTransition(async () => {
       try {
-        await acceptOwnershipTransfer(transferId)
-        setSuccess(`Ahora eres el dueño de "${eventTitle}"`)
+        const result = await acceptOwnershipTransfer(transferId)
+        if (!result.success) {
+          setError(result.error)
+          setSuccess('')
+          return
+        }
+        setSuccess(`Ahora sos el dueño de "${eventTitle}"`)
         setError('')
       } catch (err) {
         setError(err instanceof Error ? err.message : 'Error al aceptar')
@@ -48,8 +53,13 @@ export function PendingOwnershipTransfers({ transfers }: PendingOwnershipTransfe
   const handleReject = (transferId: string) => {
     startTransition(async () => {
       try {
-        await rejectOwnershipTransfer(transferId)
-        setSuccess('Solicitud rechazada')
+        const result = await rejectOwnershipTransfer(transferId)
+        if (!result.success) {
+          setError(result.error)
+          setSuccess('')
+          return
+        }
+        setSuccess(result.message)
         setError('')
       } catch (err) {
         setError(err instanceof Error ? err.message : 'Error al rechazar')
@@ -62,7 +72,7 @@ export function PendingOwnershipTransfers({ transfers }: PendingOwnershipTransfe
     <div className="space-y-4">
       <div className="border-l-4 border-primary/50 bg-primary/5 px-4 py-3 rounded">
         <p className="text-sm font-medium">
-          Tienes {transfers.length} solicitud{transfers.length !== 1 ? 'es' : ''} de transferencia pendiente{transfers.length !== 1 ? 's' : ''}
+          Tenés {transfers.length} solicitud{transfers.length !== 1 ? 'es' : ''} de transferencia pendiente{transfers.length !== 1 ? 's' : ''}
         </p>
       </div>
 

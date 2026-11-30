@@ -3,96 +3,153 @@
 import { createClient } from '@/lib/supabase/server'
 import { createClient as createAdminClient } from '@/lib/supabase/admin'
 import { revalidatePath } from 'next/cache'
+import { isMissingOwnershipTable, OWNERSHIP_TABLE_DISABLED_MESSAGE } from '@/lib/event-ownership'
 
-export async function requestOwnershipTransfer(eventId: string, targetEmail: string) {
+type ActionResult = { success: true; message: string } | { success: false; error: string }
+
+function fail(error: string): ActionResult {
+  return { success: false, error }
+}
+
+function ok(message: string): ActionResult {
+  return { success: true, message }
+}
+
+function normalizeEmail(value: string) {
+  return value.trim().toLowerCase()
+}
+
+function escapeIlike(value: string) {
+  return value.replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_')
+}
+
+function revalidateEvent(eventId: string) {
+  revalidatePath('/admin')
+  revalidatePath(`/admin/events/${eventId}`)
+  revalidatePath(`/admin/events/${eventId}/edit`)
+}
+
+async function findProfileByEmail(email: string) {
+  const supabase = await createClient()
+  const { data, error } = await supabase
+    .from('profiles')
+    .select('id, email, role')
+    .ilike('email', escapeIlike(email))
+    .maybeSingle()
+
+  if (error) throw error
+  return data
+}
+
+export async function requestOwnershipTransfer(eventId: string, targetEmail: string): Promise<ActionResult> {
   try {
-    const supabase = await createClient()
-    const adminSupabase = createAdminClient()
-
-    const { data: { user: currentUser } } = await supabase.auth.getUser()
-    if (!currentUser) {
-      throw new Error('No autenticado')
+    const email = normalizeEmail(targetEmail)
+    if (!email.includes('@') || email.length > 180) {
+      return fail('Ingresá un email válido.')
     }
 
-    // Verificar que sea el dueño del evento
+    const supabase = await createClient()
+    const { data: { user: currentUser } } = await supabase.auth.getUser()
+    if (!currentUser) return fail('Tenés que iniciar sesión.')
+
     const { data: event, error: eventError } = await supabase
       .from('events')
       .select('id, organizer_id, title')
       .eq('id', eventId)
       .eq('organizer_id', currentUser.id)
-      .single()
+      .maybeSingle()
 
     if (eventError || !event) {
-      throw new Error('Evento no encontrado o no tienes permisos')
+      return fail('Evento no encontrado o no tenés permisos.')
     }
 
-    // Buscar el usuario objetivo por email usando admin client
-    const { data: { users: targetUsers } } = await adminSupabase.auth.admin.listUsers()
-    const targetUser = targetUsers.find(u => u.email === targetEmail)
-
-    if (!targetUser) {
-      throw new Error('Usuario con ese email no existe')
+    const targetProfile = await findProfileByEmail(email)
+    if (!targetProfile) {
+      return fail('No hay un usuario registrado con ese email. La otra persona tiene que haberse creado una cuenta en Tekateka.')
     }
 
-    if (targetUser.id === currentUser.id) {
-      throw new Error('No puedes transferir a ti mismo')
+    if (targetProfile.id === currentUser.id) {
+      return fail('No podés transferirte el evento a vos mismo.')
     }
 
-    // Verificar si ya hay una transferencia pendiente
-    const { data: existingTransfer } = await supabase
+    if (targetProfile.role !== 'organizer' && targetProfile.role !== 'superadmin') {
+      return fail('Esa persona tiene que ser organizadora para poder recibir el evento.')
+    }
+
+    const { data: existingTransfer, error: existingError } = await supabase
       .from('event_ownership_transfers')
       .select('id')
       .eq('event_id', eventId)
       .eq('status', 'pending')
-      .single()
+      .maybeSingle()
 
-    if (existingTransfer) {
-      throw new Error('Ya existe una solicitud pendiente para este evento')
+    if (existingError) {
+      if (isMissingOwnershipTable(existingError)) return fail(OWNERSHIP_TABLE_DISABLED_MESSAGE)
+      throw existingError
     }
 
-    // Crear la solicitud de transferencia
+    if (existingTransfer) {
+      return fail('Ya existe una solicitud pendiente para este evento.')
+    }
+
     const { error: createError } = await supabase
       .from('event_ownership_transfers')
       .insert({
         event_id: eventId,
         current_owner_id: currentUser.id,
-        proposed_owner_id: targetUser.id,
-        proposed_owner_email: targetEmail,
+        proposed_owner_id: targetProfile.id,
+        proposed_owner_email: targetProfile.email || email,
       })
 
-    if (createError) throw createError
+    if (createError) {
+      if (isMissingOwnershipTable(createError)) return fail(OWNERSHIP_TABLE_DISABLED_MESSAGE)
+      throw createError
+    }
 
-    revalidatePath(`/admin/events/${eventId}`)
-    return { success: true, message: 'Solicitud de transferencia creada' }
+    revalidateEvent(eventId)
+    return ok('Solicitud de transferencia creada.')
   } catch (error) {
-    console.error('[v0] Error requesting ownership transfer:', error)
-    throw error
+    console.error('[ownership] Error requesting transfer:', error)
+    return fail('No se pudo crear la solicitud. Intentá de nuevo.')
   }
 }
 
-export async function acceptOwnershipTransfer(transferId: string) {
+export async function acceptOwnershipTransfer(transferId: string): Promise<ActionResult> {
   try {
     const supabase = await createClient()
-
     const { data: { user: currentUser } } = await supabase.auth.getUser()
-    if (!currentUser) {
-      throw new Error('No autenticado')
-    }
+    if (!currentUser) return fail('Tenés que iniciar sesión.')
 
-    // Obtener la solicitud de transferencia
     const { data: transfer, error: fetchError } = await supabase
       .from('event_ownership_transfers')
       .select('*')
       .eq('id', transferId)
       .eq('proposed_owner_id', currentUser.id)
       .eq('status', 'pending')
-      .single()
+      .maybeSingle()
 
-    if (fetchError || !transfer) {
-      throw new Error('Solicitud no encontrada')
+    if (fetchError) {
+      if (isMissingOwnershipTable(fetchError)) return fail(OWNERSHIP_TABLE_DISABLED_MESSAGE)
+      throw fetchError
     }
+    if (!transfer) return fail('Solicitud no encontrada.')
 
     const adminSupabase = createAdminClient()
+
+    // Primero el evento: si esto falla, la solicitud sigue pendiente.
+    const { data: updatedEvent, error: updateEventError } = await adminSupabase
+      .from('events')
+      .update({ organizer_id: currentUser.id })
+      .eq('id', transfer.event_id)
+      .eq('organizer_id', transfer.current_owner_id)
+      .select('id')
+      .maybeSingle()
+
+    if (updateEventError) throw updateEventError
+    if (!updatedEvent) {
+      return fail('El evento ya no está a nombre de quien envió la solicitud. Actualizá la página.')
+    }
+
     const { error: updateTransferError } = await adminSupabase
       .from('event_ownership_transfers')
       .update({ status: 'accepted', responded_at: new Date().toISOString() })
@@ -101,46 +158,34 @@ export async function acceptOwnershipTransfer(transferId: string) {
 
     if (updateTransferError) throw updateTransferError
 
-    const { error: updateEventError } = await adminSupabase
-      .from('events')
-      .update({ organizer_id: currentUser.id })
-      .eq('id', transfer.event_id)
-      .eq('organizer_id', transfer.current_owner_id)
-
-    if (updateEventError) throw updateEventError
-
-    revalidatePath('/admin')
-    revalidatePath(`/admin/events/${transfer.event_id}`)
-    return { success: true, message: 'Transferencia aceptada' }
+    revalidateEvent(transfer.event_id)
+    return ok('Transferencia aceptada.')
   } catch (error) {
-    console.error('[v0] Error accepting ownership transfer:', error)
-    throw error
+    console.error('[ownership] Error accepting transfer:', error)
+    return fail('No se pudo aceptar la transferencia. Intentá de nuevo.')
   }
 }
 
-export async function rejectOwnershipTransfer(transferId: string) {
+export async function rejectOwnershipTransfer(transferId: string): Promise<ActionResult> {
   try {
     const supabase = await createClient()
-
     const { data: { user: currentUser } } = await supabase.auth.getUser()
-    if (!currentUser) {
-      throw new Error('No autenticado')
-    }
+    if (!currentUser) return fail('Tenés que iniciar sesión.')
 
-    // Obtener la solicitud de transferencia
     const { data: transfer, error: fetchError } = await supabase
       .from('event_ownership_transfers')
-      .select('*')
+      .select('id')
       .eq('id', transferId)
       .eq('proposed_owner_id', currentUser.id)
       .eq('status', 'pending')
-      .single()
+      .maybeSingle()
 
-    if (fetchError || !transfer) {
-      throw new Error('Solicitud no encontrada')
+    if (fetchError) {
+      if (isMissingOwnershipTable(fetchError)) return fail(OWNERSHIP_TABLE_DISABLED_MESSAGE)
+      throw fetchError
     }
+    if (!transfer) return fail('Solicitud no encontrada.')
 
-    // Actualizar la transferencia
     const { error: updateError } = await supabase
       .from('event_ownership_transfers')
       .update({
@@ -148,40 +193,41 @@ export async function rejectOwnershipTransfer(transferId: string) {
         responded_at: new Date().toISOString(),
       })
       .eq('id', transferId)
+      .eq('status', 'pending')
 
-    if (updateError) throw updateError
+    if (updateError) {
+      if (isMissingOwnershipTable(updateError)) return fail(OWNERSHIP_TABLE_DISABLED_MESSAGE)
+      throw updateError
+    }
 
     revalidatePath('/admin')
-    return { success: true, message: 'Transferencia rechazada' }
+    return ok('Transferencia rechazada.')
   } catch (error) {
-    console.error('[v0] Error rejecting ownership transfer:', error)
-    throw error
+    console.error('[ownership] Error rejecting transfer:', error)
+    return fail('No se pudo rechazar la solicitud. Intentá de nuevo.')
   }
 }
 
-export async function cancelOwnershipTransfer(transferId: string) {
+export async function cancelOwnershipTransfer(transferId: string): Promise<ActionResult> {
   try {
     const supabase = await createClient()
-
     const { data: { user: currentUser } } = await supabase.auth.getUser()
-    if (!currentUser) {
-      throw new Error('No autenticado')
-    }
+    if (!currentUser) return fail('Tenés que iniciar sesión.')
 
-    // Obtener la solicitud de transferencia
     const { data: transfer, error: fetchError } = await supabase
       .from('event_ownership_transfers')
-      .select('*')
+      .select('event_id')
       .eq('id', transferId)
       .eq('current_owner_id', currentUser.id)
       .eq('status', 'pending')
-      .single()
+      .maybeSingle()
 
-    if (fetchError || !transfer) {
-      throw new Error('Solicitud no encontrada')
+    if (fetchError) {
+      if (isMissingOwnershipTable(fetchError)) return fail(OWNERSHIP_TABLE_DISABLED_MESSAGE)
+      throw fetchError
     }
+    if (!transfer) return fail('Solicitud no encontrada.')
 
-    // Actualizar la transferencia
     const { error: updateError } = await supabase
       .from('event_ownership_transfers')
       .update({
@@ -189,50 +235,17 @@ export async function cancelOwnershipTransfer(transferId: string) {
         responded_at: new Date().toISOString(),
       })
       .eq('id', transferId)
+      .eq('status', 'pending')
 
-    if (updateError) throw updateError
-
-    revalidatePath(`/admin/events/${transfer.event_id}`)
-    return { success: true, message: 'Solicitud de transferencia cancelada' }
-  } catch (error) {
-    console.error('[v0] Error cancelling ownership transfer:', error)
-    throw error
-  }
-}
-
-export async function getPendingTransfersForEvent(eventId: string) {
-  const supabase = await createClient()
-  const { data: { user } } = await supabase.auth.getUser()
-  if (!user) throw new Error('No autenticado')
-  const { data, error } = await supabase.from('event_ownership_transfers').select('id, proposed_owner_email, created_at').eq('event_id', eventId).eq('current_owner_id', user.id).eq('status', 'pending').maybeSingle()
-  if (error) throw error
-  return data
-}
-
-export async function getPendingTransfers() {
-  try {
-    const supabase = await createClient()
-
-    const { data: { user: currentUser } } = await supabase.auth.getUser()
-    if (!currentUser) {
-      throw new Error('No autenticado')
+    if (updateError) {
+      if (isMissingOwnershipTable(updateError)) return fail(OWNERSHIP_TABLE_DISABLED_MESSAGE)
+      throw updateError
     }
 
-    const { data: transfers, error } = await supabase
-      .from('event_ownership_transfers')
-      .select(`
-        *,
-        events:event_id(id, title, event_date)
-      `)
-      .eq('proposed_owner_id', currentUser.id)
-      .eq('status', 'pending')
-      .order('created_at', { ascending: false })
-
-    if (error) throw error
-
-    return transfers || []
+    revalidateEvent(transfer.event_id)
+    return ok('Solicitud de transferencia cancelada.')
   } catch (error) {
-    console.error('[v0] Error fetching pending transfers:', error)
-    throw error
+    console.error('[ownership] Error cancelling transfer:', error)
+    return fail('No se pudo cancelar la solicitud. Intentá de nuevo.')
   }
 }
