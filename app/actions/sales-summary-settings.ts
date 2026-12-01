@@ -5,15 +5,6 @@ import { createClient as createAdminClient } from "@/lib/supabase/admin"
 import { getOrganizerRecipients, getSummaryRange, sendOrganizerSalesSummary } from "@/lib/sales-summary"
 import type { SalesSummaryFrequency, SalesSummaryPeriod } from "@/lib/sales-summary"
 
-const defaultSettings = { frequency: "monthly" as SalesSummaryFrequency }
-
-export async function getSalesSummarySettings() {
-  const supabase = createAdminClient()
-  const { data } = await supabase.from("platform_settings").select("value").eq("key", "sales_summary").maybeSingle()
-  const frequency = data?.value && typeof data.value === "object" && "frequency" in data.value ? data.value.frequency : defaultSettings.frequency
-  return { frequency: frequency === "weekly" || frequency === "biweekly" || frequency === "off" ? frequency : "monthly" as SalesSummaryFrequency }
-}
-
 export async function saveSalesSummarySettings(frequency: SalesSummaryFrequency) {
   const { authorized } = await requireSuperadmin()
   if (!authorized) throw new Error("No autorizado")

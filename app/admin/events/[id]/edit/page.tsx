@@ -5,7 +5,7 @@ import { createClient } from "@/lib/supabase/server"
 import { EventForm } from "@/components/admin/event-form"
 import { EventOwnershipTransfer } from "@/components/admin/event-ownership-transfer"
 import { getPendingTransfersForEvent } from "@/lib/event-ownership"
-import { getAudienceTags } from "@/app/actions/audience-tags"
+import { getAudienceTags } from "@/lib/audience-tags"
 import { getMyPendingVenueProposals } from "@/lib/venue-proposals"
 
 export default async function EditEventPage({

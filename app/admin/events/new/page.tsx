@@ -6,7 +6,7 @@ import { Button } from '@/components/ui/button';
 import { ArrowLeft } from 'lucide-react';
 import Link from 'next/link';
 import { EventForm } from '@/components/admin/event-form';
-import { getAudienceTags } from '@/app/actions/audience-tags';
+import { getAudienceTags } from '@/lib/audience-tags';
 import { createClient as createAdminClient } from '@/lib/supabase/admin';
 import { getMyPendingVenueProposals } from '@/lib/venue-proposals';
 
