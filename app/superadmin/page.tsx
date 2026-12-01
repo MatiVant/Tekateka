@@ -7,8 +7,8 @@ import { MessagesInbox } from "@/components/superadmin/messages-inbox"
 import { MovementsReportButton } from "@/components/admin/movements-report-button"
 import { AudienceInsights } from "@/components/superadmin/audience-insights"
 import { AudienceTagManager } from "@/components/superadmin/audience-tag-manager"
-import { getAudienceTags } from "@/app/actions/audience-tags"
-import { getSalesSummarySettings } from "@/app/actions/sales-summary-settings"
+import { getAudienceTags } from "@/lib/audience-tags"
+import { getSalesSummarySettings } from "@/lib/sales-summary-settings"
 import { SuperAdminModuleCard } from "@/components/superadmin/superadmin-module-card"
 import { SalesSummarySettings } from "@/components/superadmin/sales-summary-settings"
 import { TicketCancellationRequests } from "@/components/superadmin/ticket-cancellation-requests"
@@ -19,6 +19,25 @@ import { MarketingCampaign } from "@/components/superadmin/marketing-campaign"
 import { VenueManager } from "@/components/superadmin/venue-manager"
 import { loadVenuesForSuperadmin } from "@/lib/venue-proposals"
 import { CalendarDays, Mail, MapPin, MessageSquareText, Tags, Users, Wallet } from "lucide-react"
+
+
+function isMissingColumn(error: { code?: string; message?: string } | null, column: string) {
+  if (!error) return false
+  const message = (error.message ?? "").toLowerCase()
+  return error.code === "42703" || error.code === "PGRST204" || message.includes(column.toLowerCase())
+}
+
+function unwrapQuery<T>(result: { data: T | null; error: { message: string; code?: string } | null }, fallback: T, label: string): T {
+  if (result.error) {
+    console.error(`[superadmin] ${label}:`, result.error.code, result.error.message)
+    return fallback
+  }
+  return result.data ?? fallback
+}
+
+function tagList(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : []
+}
 
 export default async function SuperAdminPage() {
   const { authorized, user } = await requireSuperadmin()
@@ -33,21 +52,21 @@ export default async function SuperAdminPage() {
   const [
     audienceTagOptions,
     salesSummarySettings,
-    { data: platformSettings },
-    { data: venues },
-    { data: organizers },
-    { data: organizerEventOwners },
-    { count: eventCount },
-    { count: ticketCount },
-    { data: sales },
-    { data: recentEvents },
-    { data: insightEvents },
-    { data: insightTickets },
-    { data: movements },
-    { data: movementTickets },
-    { data: rawMessages },
-    { data: rawCancellationRequests },
-    { data: ticketSearchEventRows },
+    platformSettingsRes,
+    venuesRes,
+    organizersRes,
+    organizerEventOwnersRes,
+    eventCountRes,
+    ticketCountRes,
+    salesRes,
+    recentEventsRes,
+    insightEventsRes,
+    insightTicketsRes,
+    movementsRes,
+    movementTicketsRes,
+    rawMessagesRes,
+    rawCancellationRequestsRes,
+    ticketSearchEventRowsRes,
     venueData,
   ] = await Promise.all([
     getAudienceTags(),
@@ -91,6 +110,33 @@ export default async function SuperAdminPage() {
     loadVenuesForSuperadmin(supabase),
   ])
 
+
+  const platformSettings = unwrapQuery(platformSettingsRes, null, "platform_settings")
+  const venues = unwrapQuery(venuesRes, [], "venues")
+  const organizers = unwrapQuery(organizersRes, [], "organizers")
+  const organizerEventOwners = unwrapQuery(organizerEventOwnersRes, [], "organizer_event_owners")
+  const eventCount = eventCountRes.error ? 0 : (eventCountRes.count || 0)
+  const ticketCount = ticketCountRes.error ? 0 : (ticketCountRes.count || 0)
+  if (eventCountRes.error) console.error("[superadmin] eventCount:", eventCountRes.error.code, eventCountRes.error.message)
+  if (ticketCountRes.error) console.error("[superadmin] ticketCount:", ticketCountRes.error.code, ticketCountRes.error.message)
+  const sales = unwrapQuery(salesRes, [], "sales")
+  const recentEvents = unwrapQuery(recentEventsRes, [], "recent_events")
+  const insightEvents = unwrapQuery(insightEventsRes, [], "insight_events")
+  const insightTickets = unwrapQuery(insightTicketsRes, [], "insight_tickets")
+  const movements = unwrapQuery(movementsRes, [], "movements")
+  let movementTickets = unwrapQuery(movementTicketsRes, [], "movement_tickets")
+  if (movementTicketsRes.error && isMissingColumn(movementTicketsRes.error, "payment_receipt_url")) {
+    const retry = await supabase
+      .from("tickets")
+      .select("id, event_id, buyer_name, buyer_email, buyer_phone, status, payment_status, payment_provider, payment_method, payment_id, mercado_pago_reference, final_price, charged_amount, payment_fee_amount, net_amount, payment_notes, purchased_at, paid_at, events(title)")
+      .order("purchased_at", { ascending: false })
+      .limit(1000)
+    movementTickets = unwrapQuery(retry, [], "movement_tickets.retry").map((row) => ({ ...row, payment_receipt_url: null }))
+  }
+  const rawMessages = unwrapQuery(rawMessagesRes, [], "organizer_messages")
+  const rawCancellationRequests = unwrapQuery(rawCancellationRequestsRes, [], "cancellation_requests")
+  const ticketSearchEventRows = unwrapQuery(ticketSearchEventRowsRes, [], "ticket_search_events")
+
   // Obtener estadísticas de organizadores
   const organizerGroupById = new Map<string, string>()
   for (const organizer of organizers || []) {
@@ -113,12 +159,12 @@ export default async function SuperAdminPage() {
   const buyerCounts = new Map<string, number>()
   for (const ticket of insightTickets || []) buyerCounts.set(ticket.event_id, (buyerCounts.get(ticket.event_id) || 0) + 1)
   const audienceInsights = (insightEvents || []).map((event) => {
-    const tags = event.audience_tags || []
+    const tags = tagList(event.audience_tags)
     const keywords = String(event.audience_keywords || "").toLowerCase().split(",").map((item) => item.trim()).filter(Boolean)
     const related = (insightEvents || []).filter((other) => {
       if (other.id === event.id) return false
       const otherKeywords = String(other.audience_keywords || "").toLowerCase()
-      return tags.some((tag: string) => (other.audience_tags || []).includes(tag)) || keywords.some((keyword) => otherKeywords.includes(keyword))
+      return tags.some((tag: string) => tagList(other.audience_tags).includes(tag)) || keywords.some((keyword) => otherKeywords.includes(keyword))
     }).slice(0, 3).map((other) => other.title)
     return { id: event.id, title: event.title, tags, buyers: buyerCounts.get(event.id) || 0, related }
   }).filter((event) => event.tags.length > 0)

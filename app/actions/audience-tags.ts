@@ -47,9 +47,3 @@ export async function toggleAudienceTag(id: string, active: boolean) {
   revalidatePath("/superadmin")
   revalidatePath("/admin/events/new")
 }
-
-export async function getAudienceTags() {
-  const supabase = createAdminClient()
-  const { data } = await supabase.from("audience_tag_options").select("id, name, active").order("name")
-  return data || []
-}
