@@ -17,8 +17,9 @@ import { TicketEmailRecovery } from "@/components/superadmin/ticket-email-recove
 import { TicketSearch } from "@/components/superadmin/ticket-search"
 import { MarketingCampaign } from "@/components/superadmin/marketing-campaign"
 import { VenueManager } from "@/components/superadmin/venue-manager"
+import { SuperadminPromotionCodes } from "@/components/superadmin/superadmin-promotion-codes"
 import { loadVenuesForSuperadmin } from "@/lib/venue-proposals"
-import { CalendarDays, Mail, MapPin, MessageSquareText, Tags, Users, Wallet } from "lucide-react"
+import { CalendarDays, Mail, MapPin, MessageSquareText, Tags, Ticket, Users, Wallet } from "lucide-react"
 
 
 function isMissingColumn(error: { code?: string; message?: string } | null, column: string) {
@@ -68,6 +69,7 @@ export default async function SuperAdminPage() {
     rawCancellationRequestsRes,
     ticketSearchEventRowsRes,
     venueData,
+    promoEventsRes,
   ] = await Promise.all([
     getAudienceTags(),
     getSalesSummarySettings(),
@@ -108,6 +110,8 @@ export default async function SuperAdminPage() {
       .order("event_date", { ascending: false })
       .limit(300),
     loadVenuesForSuperadmin(supabase),
+    // Todos los eventos (para elegir uno y gestionar sus códigos de compra)
+    supabase.from("events").select("id, title, event_date, status").order("event_date", { ascending: false }).limit(500),
   ])
 
 
@@ -136,6 +140,12 @@ export default async function SuperAdminPage() {
   const rawMessages = unwrapQuery(rawMessagesRes, [], "organizer_messages")
   const rawCancellationRequests = unwrapQuery(rawCancellationRequestsRes, [], "cancellation_requests")
   const ticketSearchEventRows = unwrapQuery(ticketSearchEventRowsRes, [], "ticket_search_events")
+  const promoEvents = unwrapQuery(promoEventsRes, [], "promo_events").map((event) => ({
+    id: event.id as string,
+    title: (event.title as string | null) ?? null,
+    event_date: (event.event_date as string | null) ?? null,
+    status: (event.status as string | null) ?? null,
+  }))
 
   // Obtener estadísticas de organizadores
   const organizerGroupById = new Map<string, string>()
@@ -249,6 +259,15 @@ export default async function SuperAdminPage() {
             icon={MapPin}
           >
             <VenueManager venues={venueData.catalog} proposals={venueData.proposals} proposalsEnabled={venueData.proposalsEnabled} />
+          </SuperAdminModuleCard>
+
+          <SuperAdminModuleCard
+            id="promo-codes"
+            title="Códigos de compra"
+            description="Crear y editar códigos (2x1, descuentos, precio fijo) de cualquier evento"
+            icon={Ticket}
+          >
+            <SuperadminPromotionCodes events={promoEvents} />
           </SuperAdminModuleCard>
 
           <SuperAdminModuleCard
