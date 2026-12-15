@@ -18,7 +18,8 @@ import { updateTicketReceipt } from "@/app/actions/update-ticket-receipt"
 import { findPendingPurchase, type PendingPurchase } from "@/app/actions/find-pending-purchase"
 import { formatCurrency } from "@/lib/format"
 import { handleNetworkError } from "@/lib/network-error-handler"
-import { compressReceipt, isPdf } from "@/lib/compress-image"
+import { prepareReceiptFile, readUploadError } from "@/lib/prepare-receipt"
+import { RECEIPT_ACCEPT, RECEIPT_FORMATS_HINT } from "@/lib/receipt-files"
 import { TICKET_TERMS_VERSION } from "@/lib/legal"
 
 interface TicketTier {
@@ -399,9 +400,11 @@ export function PurchaseFlow({
     setError(null)
 
     try {
-      const uploadFile = isPdf(receiptFile) ? receiptFile : await compressReceipt(receiptFile)
+      const prepared = await prepareReceiptFile(receiptFile)
+      if (!prepared.ok) throw new Error(prepared.error)
       const formData = new FormData()
-      formData.append("file", uploadFile)
+      formData.append("file", prepared.file)
+      formData.append("purpose", "receipt")
 
       console.log("[v0] Subiendo comprobante optimizado...")
 
@@ -413,12 +416,10 @@ export function PurchaseFlow({
         throw err
       })
 
-      if (!uploadResponse.ok) {
-        const errorData = await uploadResponse.json()
-        throw new Error(errorData.error || "Error al subir el comprobante")
-      }
+      if (!uploadResponse.ok) throw new Error(await readUploadError(uploadResponse, "No se pudo subir el comprobante"))
 
-      const { url } = await uploadResponse.json()
+      const { url } = (await uploadResponse.json()) as { url?: string }
+      if (!url) throw new Error("La subida no devolvió el link del comprobante. Probá de nuevo.")
       // Un mismo comprobante corresponde a toda la compra: se aplica a todas las entradas.
       await Promise.all(idsToUpdate.map((id) => updateTicketReceipt(id, url, receiptNotes || undefined)))
 
@@ -882,14 +883,14 @@ export function PurchaseFlow({
             <Input
               id="receipt"
               type="file"
-              accept="image/*,.pdf"
+              accept={RECEIPT_ACCEPT}
               required
               onChange={(e) => setReceiptFile(e.target.files?.[0] || null)}
               className="flex-1"
             />
             <Upload className="h-4 w-4 text-muted-foreground" />
           </div>
-          <p className="text-xs text-muted-foreground">Formatos aceptados: JPG, PNG, PDF (máx. 5MB)</p>
+          <p className="text-xs text-muted-foreground">{RECEIPT_FORMATS_HINT}</p>
         </div>
 
         <div className="space-y-2">

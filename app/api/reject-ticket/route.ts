@@ -191,7 +191,7 @@ export async function POST(request: NextRequest) {
                       ? `
                   <div class="info-box">
                     <h3 style="margin-top: 0; color: #6366f1;">📎 Comprobante enviado:</h3>
-                    <img src="${ticket.payment_receipt_url}" alt="Comprobante" style="max-width: 100%; border-radius: 8px; margin-top: 10px;" />
+                    ${/\.pdf($|\?)/i.test(ticket.payment_receipt_url) ? `<p style="margin: 10px 0 0;"><a href="${ticket.payment_receipt_url}" style="color: #6366f1; font-weight: 600;">Ver comprobante (PDF)</a></p>` : `<img src="${ticket.payment_receipt_url}" alt="Comprobante" style="max-width: 100%; border-radius: 8px; margin-top: 10px;" />`}
                   </div>
                   `
                       : ""
