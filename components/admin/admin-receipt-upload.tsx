@@ -4,6 +4,8 @@ import { useRef, useState } from "react"
 import { Button } from "@/components/ui/button"
 import { FileUp, Loader2 } from "lucide-react"
 import { useToast } from "@/hooks/use-toast"
+import { prepareReceiptFile, readUploadError } from "@/lib/prepare-receipt"
+import { RECEIPT_ACCEPT } from "@/lib/receipt-files"
 
 export function AdminReceiptUpload({ ticketId, compact = false }: { ticketId: string; compact?: boolean }) {
   const inputRef = useRef<HTMLInputElement>(null)
@@ -13,12 +15,13 @@ export function AdminReceiptUpload({ ticketId, compact = false }: { ticketId: st
   async function upload(file: File) {
     setLoading(true)
     try {
+      const prepared = await prepareReceiptFile(file)
+      if (!prepared.ok) throw new Error(prepared.error)
       const formData = new FormData()
       formData.append("ticketId", ticketId)
-      formData.append("file", file)
+      formData.append("file", prepared.file)
       const response = await fetch("/api/admin/upload-receipt", { method: "POST", body: formData })
-      const payload = await response.json()
-      if (!response.ok) throw new Error(payload.error || "No se pudo cargar el comprobante")
+      if (!response.ok) throw new Error(await readUploadError(response, "No se pudo cargar el comprobante"))
       toast({ title: "Comprobante cargado", description: "La entrada quedó pendiente de revisión." })
       window.location.reload()
     } catch (error) {
@@ -30,7 +33,7 @@ export function AdminReceiptUpload({ ticketId, compact = false }: { ticketId: st
   }
 
   return <>
-    <input ref={inputRef} type="file" accept="image/*,.pdf" className="sr-only" onChange={(event) => { const file = event.target.files?.[0]; if (file) void upload(file) }} />
+    <input ref={inputRef} type="file" accept={RECEIPT_ACCEPT} className="sr-only" onChange={(event) => { const file = event.target.files?.[0]; if (file) void upload(file) }} />
     <Button
       variant={compact ? "ghost" : "outline"}
       size={compact ? "icon-sm" : "sm"}

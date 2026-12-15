@@ -12,12 +12,12 @@ const DEFAULT_OPTIONS: ImageCompressionOptions = {
   maxBytes: 900 * 1024,
 }
 
-function canvasToBlob(canvas: HTMLCanvasElement, quality: number) {
+function canvasToBlob(canvas: HTMLCanvasElement, quality: number, type: string) {
   return new Promise<Blob>((resolve, reject) => {
     canvas.toBlob((blob) => {
       if (blob) resolve(blob)
       else reject(new Error("No se pudo procesar la imagen"))
-    }, "image/webp", quality)
+    }, type, quality)
   })
 }
 
@@ -43,14 +43,25 @@ export async function compressImage(file: File, options: Partial<ImageCompressio
     context.drawImage(image, 0, 0, canvas.width, canvas.height)
 
     let quality = settings.quality ?? 0.78
-    let blob = await canvasToBlob(canvas, quality)
+    let type = "image/webp"
+    let blob = await canvasToBlob(canvas, quality, type)
+    // Algunos navegadores (Safari viejo) no generan WebP y devuelven un PNG
+    // enorme sin comprimir. En ese caso se usa JPG con fondo blanco.
+    if (blob.type !== "image/webp") {
+      type = "image/jpeg"
+      context.globalCompositeOperation = "destination-over"
+      context.fillStyle = "#ffffff"
+      context.fillRect(0, 0, canvas.width, canvas.height)
+      blob = await canvasToBlob(canvas, quality, type)
+    }
     while (settings.maxBytes && blob.size > settings.maxBytes && quality > 0.5) {
       quality -= 0.06
-      blob = await canvasToBlob(canvas, quality)
+      blob = await canvasToBlob(canvas, quality, type)
     }
 
-    return new File([blob], `${file.name.replace(/\.[^.]+$/, "")}.webp`, {
-      type: "image/webp",
+    const extension = blob.type === "image/webp" ? "webp" : blob.type === "image/jpeg" ? "jpg" : "png"
+    return new File([blob], `${file.name.replace(/\.[^.]+$/, "") || "imagen"}.${extension}`, {
+      type: blob.type || type,
       lastModified: Date.now(),
     })
   } finally {

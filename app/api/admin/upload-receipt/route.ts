@@ -1,4 +1,4 @@
-import { uploadPublicFile } from "@/lib/supabase/storage-upload"
+import { storeReceiptFile } from "@/lib/receipt-storage"
 import { NextResponse } from "next/server"
 import { createClient as createServerClient } from "@/lib/supabase/server"
 import { createClient as createAdminClient } from "@/lib/supabase/admin"
@@ -12,8 +12,6 @@ export async function POST(request: Request) {
   const ticketId = String(formData.get("ticketId") || "")
   const file = formData.get("file")
   if (!ticketId || !(file instanceof File)) return NextResponse.json({ error: "Falta el comprobante" }, { status: 400 })
-  if (file.size > 5 * 1024 * 1024) return NextResponse.json({ error: "El archivo no puede superar 5 MB" }, { status: 400 })
-  if (!file.type.startsWith("image/") && file.type !== "application/pdf") return NextResponse.json({ error: "Solo se aceptan imágenes o PDF" }, { status: 400 })
 
   const supabase = createAdminClient()
   const { data: ticket } = await supabase
@@ -37,13 +35,12 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: "No se pudieron identificar las entradas de la compra" }, { status: 500 })
   }
 
-  let url: string
-  try {
-    url = await uploadPublicFile("payment-receipts", `receipts/${ticketId}-${Date.now()}-${file.name}`, file)
-  } catch (error) {
-    console.error("Admin receipt upload error:", error)
-    return NextResponse.json({ error: "No se pudo subir el comprobante" }, { status: 503 })
+  const stored = await storeReceiptFile(file, ticketId)
+  if (!stored.ok) {
+    const message = stored.error === "STORAGE_UPLOAD_UNAVAILABLE" ? "No se pudo guardar el comprobante. Probá de nuevo en unos minutos." : stored.error
+    return NextResponse.json({ error: message }, { status: stored.status })
   }
+  const url = stored.url
   const { error } = await supabase
     .from("tickets")
     .update({ payment_receipt_url: url })
