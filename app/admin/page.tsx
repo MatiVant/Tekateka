@@ -43,11 +43,17 @@ type EventSettlementSummary = { door_paid_count: number | null; door_paid_unit_p
 type DoorSaleSummary = { event_id: string; quantity: number; unit_price: number | string }
 
 type AdminPageProps = {
-  searchParams: Promise<{ tab?: string; q?: string }>
+  searchParams: Promise<{
+    tab?: string
+    q?: string
+    mp_connected?: string
+    mp_disconnected?: string
+    mp_error?: string
+  }>
 }
 
 export default async function AdminPage({ searchParams }: AdminPageProps) {
-  const { tab, q } = await searchParams
+  const { tab, q, mp_connected, mp_disconnected, mp_error } = await searchParams
   const { authorized, user, profile } = await requireAuth(["organizer", "superadmin"])
 
   if (!authorized || !user) {
@@ -204,7 +210,15 @@ export default async function AdminPage({ searchParams }: AdminPageProps) {
         {/* Header */}
         <div className="mb-12">
           <div className="mb-6 grid gap-3 md:grid-cols-[minmax(0,1fr)_auto] md:items-start">
-            <MercadoPagoConnect connected={Boolean(mercadoPagoConnection)} isSuperadmin={profile?.role === "superadmin"} />
+            <MercadoPagoConnect
+              connected={Boolean(mercadoPagoConnection)}
+              isSuperadmin={profile?.role === "superadmin"}
+              status={{
+                connected: mp_connected === "true",
+                disconnected: mp_disconnected === "true",
+                error: mp_error || null,
+              }}
+            />
             {profile?.role === "superadmin" && <div className="rounded-lg border border-primary/20 bg-card px-4 py-3"><p className="text-sm"><span className="font-medium text-primary">Superadmin</span><br /><span className="text-muted-foreground">Eventos ilimitados</span></p></div>}
           </div>
 

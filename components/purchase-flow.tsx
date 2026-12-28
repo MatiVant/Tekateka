@@ -169,7 +169,11 @@ export function PurchaseFlow({
   }, [eventId, supabase])
 
   useEffect(() => {
-    const payment = new URLSearchParams(window.location.search).get("payment")
+    const params = new URLSearchParams(window.location.search)
+    const payment = params.get("payment")
+    // Checkout Pro agrega payment_id / collection_id / external_reference al volver.
+    const paymentId = params.get("payment_id") || params.get("collection_id")
+    const externalReference = params.get("external_reference")
 
     queueMicrotask(() => {
       void fetchTiers()
@@ -177,6 +181,23 @@ export function PurchaseFlow({
       if (payment === "success") {
         setPaymentNotice("Pago recibido. Estamos confirmando tu compra; podés seguir el estado en Mis entradas.")
         setStep("success")
+        if (paymentId && externalReference) {
+          void fetch("/api/mercadopago/verify", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ paymentId, externalReference }),
+          })
+            .then(async (response) => {
+              if (!response.ok) return
+              const result = await response.json().catch(() => null)
+              if (result?.status === "approved") {
+                setPaymentNotice("Pago confirmado. Te enviamos las entradas por email.")
+              } else if (result?.status === "pending") {
+                setPaymentNotice("El pago quedó pendiente. Consultá el estado actualizado en Mis entradas.")
+              }
+            })
+            .catch(() => undefined)
+        }
       } else if (payment === "pending") {
         setPaymentNotice("El pago quedó pendiente. Consultá el estado actualizado en Mis entradas.")
         setStep("success")
