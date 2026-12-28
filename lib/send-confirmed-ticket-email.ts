@@ -37,12 +37,29 @@ export async function sendConfirmedTicketEmail(ticketIds: string[], force = fals
     const purchaseGroupId = firstTicket.purchase_group_id
     if (purchaseGroupId) {
       const { data: existingDelivery } = await supabase.from("ticket_email_deliveries").select("id, status").eq("purchase_group_id", purchaseGroupId).maybeSingle()
-      if (existingDelivery?.status === "sent" && !force) return { sent: true, emailId: null, alreadySent: true }
+      if (!force && (existingDelivery?.status === "sent" || existingDelivery?.status === "sending")) {
+        // Idempotencia: verify y webhook pueden llegar juntos; no reenviar ni solapar envíos.
+        return { sent: true, emailId: null, alreadySent: true }
+      }
       if (existingDelivery) {
-        deliveryId = existingDelivery.id
-        await supabase.from("ticket_email_deliveries").update({ status: "sending", error_message: null, attempts: 1, updated_at: new Date().toISOString() }).eq("id", deliveryId)
+        const { data: claimed } = await supabase
+          .from("ticket_email_deliveries")
+          .update({ status: "sending", error_message: null, attempts: 1, updated_at: new Date().toISOString() })
+          .eq("id", existingDelivery.id)
+          .in("status", force ? ["pending", "failed", "sent", "sending"] : ["pending", "failed"])
+          .select("id")
+          .maybeSingle()
+        if (!claimed && !force) return { sent: true, emailId: null, alreadySent: true }
+        deliveryId = claimed?.id ?? existingDelivery.id
       } else {
-        const { data: createdDelivery } = await supabase.from("ticket_email_deliveries").insert({ purchase_group_id: purchaseGroupId, event_id: firstTicket.event_id, buyer_email: firstTicket.buyer_email, ticket_ids: ticketIds, status: "sending", attempts: 1 }).select("id").single()
+        const { data: createdDelivery, error: insertError } = await supabase
+          .from("ticket_email_deliveries")
+          .insert({ purchase_group_id: purchaseGroupId, event_id: firstTicket.event_id, buyer_email: firstTicket.buyer_email, ticket_ids: ticketIds, status: "sending", attempts: 1 })
+          .select("id")
+          .single()
+        if (insertError?.code === "23505") {
+          return { sent: true, emailId: null, alreadySent: true }
+        }
         deliveryId = createdDelivery?.id ?? null
       }
     }

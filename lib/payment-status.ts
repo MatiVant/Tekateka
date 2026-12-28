@@ -1,4 +1,4 @@
-export type PaymentStatus = "pending" | "submitted" | "approved" | "rejected"
+export type PaymentStatus = "pending" | "submitted" | "approved" | "rejected" | "refunded"
 
 export function getPaymentStatusLabel(status?: string | null) {
   switch (status) {
@@ -6,6 +6,8 @@ export function getPaymentStatusLabel(status?: string | null) {
       return "Pago aprobado"
     case "rejected":
       return "Pago rechazado"
+    case "refunded":
+      return "Pago reembolsado"
     case "submitted":
       return "Comprobante enviado"
     case "pending":
